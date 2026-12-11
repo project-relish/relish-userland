@@ -55,3 +55,7 @@ xcrun --sdk macosx clang -arch arm64 -mmacos-version-min=14.0 -isysroot $SDK -O2
 	-framework IOKit -framework IOUSBHost -o out/macos/sweet-usbhidd usb/sweet-usbhidd.m
 codesign -f -s - out/macos/sweet-usbhidd
 echo out/macos/sweet-usbhidd
+# 2026-12-11: rebootbl (jb/rebootbl.c): PMIC restart reason "bootloader", then reboot -> fastboot
+$CC -o out/macos/rebootbl jb/rebootbl.c
+codesign -f -s - out/macos/rebootbl
+echo out/macos/rebootbl

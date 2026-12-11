@@ -1,5 +1,5 @@
 /*
- * rebootbl: reboot the phone into the bootloader (fastboot), from iOS. 2026-11-17.
+ * rebootbl: reboot the phone into the bootloader (fastboot), from iOS or macOS. 2026-11-17; macOS 2026-12-11.
  *   rebootbl        set the PMIC's restart reason to "bootloader", then reboot
  *   rebootbl -n     only set it and read it back (no reboot; the next reboot of any kind then lands in fastboot)
  *   rebootbl -c     clear it again (normal boot), read it back
@@ -10,7 +10,7 @@
  * The register is reached over the SPMI PMIC arbiter v5 as execution environment 0, through /dev/pmem (boot-arg
  * sweetpmem=1, root): the PON peripheral's APID from the core's PPID table (owned by EE0), a read on its observer
  * channel (obsrvr + 0x80 * apid) and the write on its own channel (chnls + 0x10000 * apid; 0x80 * apid there was an
- * XPU violation -> CrashDump). Bit 0 of the register is kept. Then /var/jb/sbin/reboot.
+ * XPU violation -> CrashDump). Bit 0 of the register is kept. Then /sbin/reboot (macOS), or /var/jb/sbin/reboot (iOS).
  * MIT, as userland/.
  */
 #include <errno.h>
@@ -130,7 +130,9 @@ int main(int argc, char **argv)
 		return 0;
 	fflush(stdout);
 	sync();
-	execl("/var/jb/sbin/reboot", "reboot", (char *)NULL);
-	fprintf(stderr, "rebootbl: exec /var/jb/sbin/reboot: %s (the reason stays set: reboot by hand)\n", strerror(errno));
+	if (access("/sbin/reboot", X_OK) == 0)
+		execl("/sbin/reboot", "reboot", (char *)NULL);         /* macOS */
+	execl("/var/jb/sbin/reboot", "reboot", (char *)NULL);          /* iOS (Procursus) */
+	fprintf(stderr, "rebootbl: exec reboot: %s (the reason stays set: reboot by hand)\n", strerror(errno));
 	return 1;
 }
