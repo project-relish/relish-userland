@@ -1,4 +1,4 @@
-/* generated from the phone kernel sde_dbg.c dbg_bus_sde_sm8150[] (2026-12-09) */
+/* SPDX-License-Identifier: GPL-2.0-only (a table from the Linux msm kernel). Generated from the phone kernel sde_dbg.c dbg_bus_sde_sm8150[] (2026-12-09) */
 static const struct { uint16_t wr, blk, tst; const char *what; } dbgbus_sm8150[] = {
 	{ DBGBUS_SSPP0, 35, 2, "Unpack 0 sspp 0" },
 	{ DBGBUS_SSPP0, 50, 2, "Unpack 0 sspp 0" },
