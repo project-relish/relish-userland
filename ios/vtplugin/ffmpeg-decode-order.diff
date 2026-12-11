@@ -1,0 +1,150 @@
+--- a/libavcodec/h264dec.h
++++ b/libavcodec/h264dec.h
+@@ -470,6 +470,7 @@
+     int last_pocs[H264_MAX_DPB_FRAMES];
+     H264Picture *next_output_pic;
+     int next_outputed_poc;
++    int decode_order;
+     int poc_offset;         ///< PicOrderCnt_offset from SMPTE RDD-2006
+ 
+     /**
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -1094,6 +1094,7 @@
+     { "enable_er", "Enable error resilience on damaged frames (unsafe)", OFFSET(enable_er), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, VD },
+     { "x264_build", "Assume this x264 version if no x264 version found in any SEI", OFFSET(x264_build), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VD },
+     { "skip_gray", "Do not return gray gap frames", OFFSET(skip_gray), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
++    { "decode_order", "Output pictures in decode order", OFFSET(decode_order), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 1, VD },
+     { "noref_gray", "Avoid using gray gap frames as references", OFFSET(noref_gray), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
+     { NULL },
+ };
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -430,6 +430,7 @@
+ 
+     h->next_output_pic   = h1->next_output_pic;
+     h->next_outputed_poc = h1->next_outputed_poc;
++    h->decode_order      = h1->decode_order;
+     h->poc_offset        = h1->poc_offset;
+ 
+     memcpy(h->mmco, h1->mmco, sizeof(h->mmco));
+@@ -1303,6 +1304,16 @@
+     cur->mmco_reset = h->mmco_reset;
+     h->mmco_reset = 0;
+ 
++    /* The caller invokes this only after both fields of a field-coded frame
++     * have been decoded. Do not put this picture in the display-order queue.
++     */
++    if (h->decode_order) {
++        h->next_output_pic = cur;
++        h->next_outputed_poc = cur->poc;
++        h->avctx->has_b_frames = 0;
++        return 0;
++    }
++
+     if (sps->bitstream_restriction_flag ||
+         h->avctx->strict_std_compliance >= FF_COMPLIANCE_STRICT) {
+         h->avctx->has_b_frames = FFMAX(h->avctx->has_b_frames, sps->num_reorder_frames);
+--- a/libavcodec/hevc/hevcdec.h
++++ b/libavcodec/hevc/hevcdec.h
+@@ -490,6 +490,7 @@
+ typedef struct HEVCContext {
+     const AVClass *c;  // needed by private avoptions
+     AVCodecContext *avctx;
++    int decode_order;
+ 
+     HEVCLocalContext     *local_ctx;
+     unsigned           nb_local_ctx;
+@@ -684,6 +685,7 @@
+ int ff_hevc_output_frames(HEVCContext *s,
+                           unsigned layers_active_decode, unsigned layers_active_output,
+                           unsigned max_output, unsigned max_dpb, int discard);
++int ff_hevc_output_current_frame(HEVCContext *s, HEVCFrame *frame, unsigned layer);
+ 
+ void ff_hevc_unref_frame(HEVCFrame *frame, int flags);
+ 
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3381,11 +3381,13 @@
+ 
+     s->cur_frame->f->pict_type = 3 - s->sh.slice_type;
+ 
+-    ret = ff_hevc_output_frames(s, s->layers_active_decode, s->layers_active_output,
+-                                sps->temporal_layer[sps->max_sub_layers - 1].num_reorder_pics,
+-                                sps->temporal_layer[sps->max_sub_layers - 1].max_dec_pic_buffering, 0);
+-    if (ret < 0)
+-        goto fail;
++    if (!s->decode_order) {
++        ret = ff_hevc_output_frames(s, s->layers_active_decode, s->layers_active_output,
++                                    sps->temporal_layer[sps->max_sub_layers - 1].num_reorder_pics,
++                                    sps->temporal_layer[sps->max_sub_layers - 1].max_dec_pic_buffering, 0);
++        if (ret < 0)
++            goto fail;
++    }
+ 
+     if (s->avctx->hwaccel) {
+         AVCodecInternal *avci = s->avctx->internal;
+@@ -3798,8 +3800,14 @@
+         if (!l->cur_frame)
+             continue;
+ 
+-        if (ret >= 0)
++        if (ret >= 0) {
+             ret = hevc_frame_end(s, l);
++            /* Output the completed picture before the next packet is decoded;
++             * pic_output_flag and RASL filtering remain handled above.
++             */
++            if (ret >= 0 && s->decode_order)
++                ret = ff_hevc_output_current_frame(s, l->cur_frame, i);
++        }
+ 
+         if (s->avctx->active_thread_type == FF_THREAD_FRAME)
+             ff_progress_frame_report(&l->cur_frame->tf, INT_MAX);
+@@ -4069,6 +4077,7 @@
+     s->nal_length_size = s0->nal_length_size;
+     s->layers_active_decode = s0->layers_active_decode;
+     s->layers_active_output = s0->layers_active_output;
++    s->decode_order = s0->decode_order;
+ 
+     s->film_grain_warning_shown = s0->film_grain_warning_shown;
+ 
+@@ -4221,6 +4230,8 @@
+ static const AVOption options[] = {
+     { "apply_defdispwin", "Apply default display window from VUI", OFFSET(apply_defdispwin),
+         AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, PAR },
++    { "decode_order", "Output pictures in decode order", OFFSET(decode_order),
++        AV_OPT_TYPE_INT, {.i64 = 0}, 0, 1, PAR },
+     { "strict-displaywin", "strictly apply default display window size", OFFSET(apply_defdispwin),
+         AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, PAR },
+     { "view_ids", "Array of view IDs that should be decoded and output; a single -1 to decode all views",
+--- a/libavcodec/hevc/refs.c
++++ b/libavcodec/hevc/refs.c
+@@ -264,7 +264,28 @@
+          }
+     }
+ }
++
++int ff_hevc_output_current_frame(HEVCContext *s, HEVCFrame *frame, unsigned layer)
++{
++    AVFrame *f;
++    int ret = 0;
++    int output;
+ 
++    if (!frame || !(frame->flags & HEVC_FRAME_FLAG_OUTPUT))
++        return 0;
++
++    output = !!(s->layers_active_output & (1U << layer));
++    f = frame->needs_fg ? frame->frame_grain : frame->f;
++    if (output) {
++        if (frame->flags & HEVC_FRAME_FLAG_CORRUPT)
++            f->flags |= AV_FRAME_FLAG_CORRUPT;
++        f->pkt_dts = s->pkt_dts;
++        ret = av_container_fifo_write(s->output_fifo, f, AV_CONTAINER_FIFO_FLAG_REF);
++    }
++    ff_hevc_unref_frame(frame, HEVC_FRAME_FLAG_OUTPUT);
++    return ret;
++}
++
+ int ff_hevc_output_frames(HEVCContext *s,
+                           unsigned layers_active_decode, unsigned layers_active_output,
+                           unsigned max_output, unsigned max_dpb, int discard)
