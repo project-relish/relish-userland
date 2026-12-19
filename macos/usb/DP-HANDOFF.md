@@ -136,6 +136,33 @@ So: **a DP-type interface never gives a CTL its frame start, and never pulls pix
 - Separate bug seen today: a boot can stall on the Apple logo (WindowServer gets "vsyncs sent 0" from SweetFramebuffer
   and stops). Killing WindowServer does not recover it, because a stale IOMobileFramebuffer user client stays behind.
 
+## Display modes (2026-12-14)
+The DP desktop is no longer a fixed 1920x1080@60 for the whole boot, and the phone panel is no longer a stretched
+1920x1080 when undocked.
+- Undocked, macOS gets the panel's own mode: 1440x3120, drawn 1:1 (boot-args `sweetfb_rot=0 sweetfb_div=1`); System
+  Settings > Displays offers macOS's scaled "looks like" sizes (720x1560 at 2x is the sharp one).
+- `dpaux dock` lists every EDID mode it can drive (detailed timings and the CTA VICs it knows the full timing of; pixel
+  clock up to `maxpclk=` kHz, default 300000; what the link carries at 24 bpp; up to 18 MB a frame, about 2560x1600),
+  writes them to the kernel (`kern.sweet_fb_dp_modes`, the default marked `*`) and trains the default: the EDID's
+  preferred resolution at the highest refresh it can drive. `mode=WxH@Hz` picks another. Before `kern.sweet_fb_dp_on=1`
+  it writes the mode to `kern.sweet_fb_dp_mode` ("W H mHz"); the kernel lays its DP buffers out for it
+  (`kern.sweet_fb_dp` shows them; two in the splash region's upper half when they fit, else the second one in the
+  panel's memory, which nothing shows while docked).
+- On `kern.sweet_fb_dp_on=1` the kernel's desktop takes the DP size, the panel's mode list is replaced by the
+  monitor's (IOMobileFramebuffer `TimingElements`: IDs from 100, the default Score 90, the others 10, at each mode's
+  refresh; `ColorElements`), and WindowServer gets a hotplug notification (type 0, values 1, 0). On `=0` the panel's
+  mode and a hotplug again.
+- A mode picked in System Settings > Displays reaches the kernel as SetDigitalOutMode (selector 0x17); one that is not
+  on the link shows in `kern.sweet_fb_dp_want` ("ID W H mHz"), and relish-dockd runs `dpaux retime`: the kernel holds
+  its frames (`kern.sweet_fb_dp_mode` written while on), the DP path goes off and the dock runs again at that mode, and
+  `kern.sweet_fb_dp_on=1` ends the hold (no hotplug: WindowServer asked for it). `dpaux retime mode=WxH@Hz` by hand.
+- The kernel's present timer runs at the DP mode's refresh. `kern.sweet_fb_hotplug="A0 A1"` republishes the modes and
+  sends a hotplug notification with those values (a test).
+- What macOS reads, from macOS 27.2's own frameworks (no Apple code here): modes are the registry arrays
+  `TimingElements` (ID, Score, IsVirtual, HorizontalAttributes/VerticalAttributes with Active and PreciseSyncRate, Hz
+  in 16.16) and `ColorElements` (ID, PixelEncoding, Depth, Colorimetry, EOTF, DynamicRange); SetDigitalOutMode is user
+  client selector 0x17 [timing ID, color ID]; hotplug is notification type 0 (vsync is 5); SetClamshellState is 0x59.
+
 ## Rules from the user (keep)
 - Give exact commands every time, with output shown via `tee`. Test tools must be re-runnable with no phone reboot
   between tests. Batch tests, with extended logging.

@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include "pmem.h"
@@ -707,6 +708,136 @@ static void dpcd_edid(void)
 	}
 }
 
+/* ==== the monitor's modes (2026-12-11, Relish) ====
+ * Every mode the EDID offers (detailed timings in the base block and the CEA extension, standard and established
+ * timings, CEA short video descriptors), each with what it needs from the link and what this port can do today:
+ *   now       the one path that is wired: 1920x1080 at ~60 Hz, pixel clock <= 150 MHz (pick_mode)
+ *   link ok   fits the DP link (lanes from the PD pin assignment: C = 4, D = 2; rate from DPCD), not wired yet
+ *   wide      wider than 2560: needs the dual mixer (LM2+LM3 -> MERGE_3D_1 -> INTF0), not wired yet
+ *   too fast  more than the link carries at 24 bits per pixel
+ * Written to /var/local/dp/modes.txt (and the EDID to /var/local/dp/edid.bin) on every run that reads the EDID; the
+ * dock daemon and, later, the kernel's mode list read them. */
+struct emode { unsigned w, h, hz, pclk; const char *src; };
+
+static unsigned dp_lanes_now(void)
+{
+	size_t len = 0;
+	char *buf = NULL;
+	unsigned lanes = 2;                                     /* pin assignment D, the common dock case */
+	if (sysctlbyname("kern.sweet_pd", NULL, &len, NULL, 0) == 0 && len && (buf = calloc(1, len + 4096)) != NULL &&
+	    (len += 4095, sysctlbyname("kern.sweet_pd", buf, &len, NULL, 0) == 0)) {
+		const char *pa = strstr(buf, "pin assignment ");
+		if (pa && (pa[15] == 'C' || pa[15] == 'E'))
+			lanes = 4;
+	}
+	free(buf);
+	unsigned sink = g_dpcd_ok ? (g_dpcd[2] & 0x1f) : 4;
+	return sink && sink < lanes ? sink : lanes;
+}
+
+static void modes_add(struct emode *m, unsigned *n, unsigned w, unsigned h, unsigned hz, unsigned pclk, const char *src)
+{
+	if (!w || !h || !hz || *n >= 64)
+		return;
+	for (unsigned i = 0; i < *n; i++)
+		if (m[i].w == w && m[i].h == h && (m[i].hz + 1 >= hz && m[i].hz <= hz + 1)) {
+			if (!m[i].pclk && pclk)
+				m[i].pclk = pclk;
+			return;
+		}
+	m[(*n)++] = (struct emode){ w, h, hz, pclk, src };
+}
+
+static void modes_dtd(struct emode *m, unsigned *n, const uint8_t *t, const char *src)
+{
+	unsigned pclk = (unsigned)(t[0] | t[1] << 8) * 10;
+	if (!pclk)
+		return;                                          /* a display descriptor, not a timing */
+	unsigned ha = t[2] | (t[4] & 0xf0) << 4, hb = t[3] | (t[4] & 0x0f) << 8;
+	unsigned va = t[5] | (t[7] & 0xf0) << 4, vb = t[6] | (t[7] & 0x0f) << 8;
+	if (!(ha + hb) || !(va + vb))
+		return;
+	unsigned hz = (unsigned)(((uint64_t)pclk * 1000 + (ha + hb) * (va + vb) / 2) / ((ha + hb) * (va + vb)));
+	modes_add(m, n, ha, va, hz, pclk, src);
+}
+
+/* CEA-861 VICs worth knowing on a desk monitor or TV: w, h, Hz, pixel clock kHz */
+static const unsigned cea_vic[][5] = {
+	{ 1, 640, 480, 60, 25175 }, { 4, 1280, 720, 60, 74250 }, { 16, 1920, 1080, 60, 148500 },
+	{ 19, 1280, 720, 50, 74250 }, { 31, 1920, 1080, 50, 148500 }, { 32, 1920, 1080, 24, 74250 },
+	{ 33, 1920, 1080, 25, 74250 }, { 34, 1920, 1080, 30, 74250 }, { 47, 1280, 720, 120, 148500 },
+	{ 63, 1920, 1080, 120, 297000 }, { 64, 1920, 1080, 100, 297000 }, { 93, 3840, 2160, 24, 297000 },
+	{ 94, 3840, 2160, 25, 297000 }, { 95, 3840, 2160, 30, 297000 }, { 96, 3840, 2160, 50, 594000 },
+	{ 97, 3840, 2160, 60, 594000 }, { 118, 1920, 1080, 120, 297000 },
+};
+
+static void modes_write(void)
+{
+	if (!g_edid_ok)
+		return;
+	struct emode m[64];
+	unsigned n = 0;
+	const uint8_t *e = g_edid;
+	for (unsigned d = 54; d <= 108; d += 18)
+		modes_dtd(m, &n, e + d, d == 54 ? "preferred" : "detailed");
+	for (unsigned i = 38; i < 54; i += 2) {                   /* standard timings */
+		if (e[i] == 0x01 && e[i + 1] == 0x01)
+			continue;
+		unsigned w = (e[i] + 31) * 8, a = e[i + 1] >> 6, hz = (e[i + 1] & 0x3f) + 60;
+		unsigned h = a == 0 ? w * 10 / 16 : a == 1 ? w * 3 / 4 : a == 2 ? w * 4 / 5 : w * 9 / 16;
+		modes_add(m, &n, w, h, hz, 0, "standard");
+	}
+	static const unsigned est[][4] = { { 35, 0x20, 640, 480 }, { 35, 0x01, 800, 600 }, { 36, 0x08, 1024, 768 },
+		{ 36, 0x01, 1280, 1024 } };                                 /* established timings @ 60 / 75 Hz */
+	for (unsigned i = 0; i < sizeof(est) / sizeof(est[0]); i++)
+		if (e[est[i][0]] & est[i][1])
+			modes_add(m, &n, est[i][2], est[i][3], est[i][3] == 1024 ? 75 : 60, 0, "established");
+	const uint8_t *x = g_edid + 128;
+	if (e[126] && x[0] == 0x02) {
+		for (unsigned p = 4; p < x[2] && p < 127;) {
+			unsigned tag = x[p] >> 5, len = x[p] & 31;
+			if (tag == 2)
+				for (unsigned j = 1; j <= len; j++) {
+					unsigned b = x[p + j];               /* 129-192: VIC 1-64 marked native; else the VIC itself */
+					unsigned vic = (b >= 129 && b <= 192) ? (b & 0x7f) : b;
+					for (unsigned k = 0; k < sizeof(cea_vic) / sizeof(cea_vic[0]); k++)
+						if (cea_vic[k][0] == vic)
+							modes_add(m, &n, cea_vic[k][1], cea_vic[k][2], cea_vic[k][3], cea_vic[k][4], "CEA");
+				}
+			p += len + 1;
+		}
+		for (unsigned d = x[2]; d >= 4 && d + 18 <= 127; d += 18)
+			modes_dtd(m, &n, x + d, "CEA detailed");
+	}
+	unsigned lanes = dp_lanes_now(), rc = g_dpcd_ok ? g_dpcd[1] : 0x14;
+	unsigned rate = rc >= 0x1e ? 810000 : rc >= 0x14 ? 540000 : rc >= 0x0a ? 270000 : 162000;   /* kHz per lane */
+	uint64_t cap_kbps = (uint64_t)rate * 8 * lanes;           /* 8b/10b: 8 data bits per symbol clock and lane */
+	if (mkdir("/var/local/dp", 0755) && errno != EEXIST)
+		return;
+	FILE *f = fopen("/var/local/dp/modes.txt.new", "w");
+	if (!f)
+		return;
+	fprintf(f, "# monitor modes from its EDID (dpaux %s); link: %u lanes at %u.%02u Gb/s, %llu Mb/s for pixels\n",
+	    __DATE__, lanes, rate / 100000, rate / 1000 % 100, (unsigned long long)(cap_kbps / 1000));
+	fprintf(f, "# status   width height hz pixel-kHz needs-Mb/s source\n");
+	for (unsigned i = 0; i < n; i++) {
+		unsigned pclk = m[i].pclk ? m[i].pclk : (unsigned)((uint64_t)m[i].w * m[i].h * m[i].hz * 115 / 100 / 1000);
+		uint64_t need = (uint64_t)pclk * 24;
+		const char *st = (m[i].w == 1920 && m[i].h == 1080 && m[i].hz >= 59 && m[i].hz <= 61 && pclk <= 150000) ? "now" :
+		    need > cap_kbps ? "too-fast" : m[i].w > 2560 ? "wide" : "link-ok";
+		fprintf(f, "%-9s %5u %5u %3u %7u %6llu %s%s\n", st, m[i].w, m[i].h, m[i].hz, pclk,
+		    (unsigned long long)(need / 1000), m[i].src, m[i].pclk ? "" : " (pixel clock estimated)");
+	}
+	fclose(f);
+	rename("/var/local/dp/modes.txt.new", "/var/local/dp/modes.txt");
+	int fd = open("/var/local/dp/edid.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0) {
+		(void)write(fd, g_edid, e[126] ? 256 : 128);
+		close(fd);
+	}
+	say("  %u modes written to /var/local/dp/modes.txt (%u lanes, %u kHz link)", n, lanes, rate);
+}
+
 /* ==== step 4: main link (link training + the DP controller's own test pattern), 2026-12-09 ====
  * Sources: phy-qcom-qmp-combo.c (qmp_v4_dp_serdes_tbl, rate tables, qmp_v4_dp_tx_tbl, qmp_combo_dp_power_on,
  * qmp_v456_configure_dp_phy, qmp_v4_configure_dp_phy, qmp_v4_configure_dp_tx, qmp_combo_configure_dp_swing,
@@ -1239,33 +1370,197 @@ struct vmode {
 	bool hpos, vpos;
 };
 
-static struct vmode pick_mode(void)
+/*
+ * 2026-12-14: any mode the monitor offers that this path can drive, not only 1920x1080@60. Candidates are the EDID's
+ * detailed timings (base block and CTA extension) and the CTA VICs below (full CTA-861 timings); kept when the pixel
+ * clock is at most maxpclk= (default 300000 kHz), the link can carry it (24 bpp, the sink's top rate and our lanes),
+ * and a frame fits the kernel's DP buffer (18 MB: up to about 2560x1600). Chosen: mode=WxH@Hz if given; on a retime
+ * the mode WindowServer asked for (kern.sweet_fb_dp_want); otherwise the EDID's preferred resolution at the highest
+ * refresh it can be driven at (else the largest, then fastest). The list goes to the kernel (kern.sweet_fb_dp_modes,
+ * the default marked preferred), which offers it to macOS (System Settings > Displays).
+ */
+struct dmode {
+	struct vmode m;
+	unsigned mhz;
+	bool pref;
+	const char *src;
+};
+static const struct { unsigned vic, pclk, ha, hfp, hsw, hbp, va, vfp, vsw, vbp; } cea_full[] = {
+	{ 16, 148500, 1920, 88, 44, 148, 1080, 4, 5, 36 }, { 31, 148500, 1920, 528, 44, 148, 1080, 4, 5, 36 },
+	{ 63, 297000, 1920, 88, 44, 148, 1080, 4, 5, 36 }, { 64, 297000, 1920, 528, 44, 148, 1080, 4, 5, 36 },
+	{ 118, 297000, 1920, 88, 44, 148, 1080, 4, 5, 36 },
+	{ 4, 74250, 1280, 110, 40, 220, 720, 5, 5, 20 }, { 19, 74250, 1280, 440, 40, 220, 720, 5, 5, 20 },
+	{ 47, 148500, 1280, 110, 40, 220, 720, 5, 5, 20 },
+};
+static unsigned o_maxpclk = 300000;
+static const char *o_mode;                               /* mode=WxH@Hz */
+static bool o_retime;
+static unsigned g_mode_mhz = 60000;                      /* refresh of the chosen mode, mHz */
+#define DP_BUF_BYTES    18874368u                        /* the kernel's DP buffer (SweetFramebuffer fbdp_layout) */
+
+static unsigned vmode_mhz(const struct vmode *m)
 {
-	struct vmode m = { 148500, 1920, 88, 44, 148, 1080, 4, 5, 36, true, true };  /* CEA-861 VIC 16, 1080p60 */
-	if (!g_edid_ok) {
-		say("  mode: no EDID, CEA 1920x1080@60");
-		return m;
-	}
-	const uint8_t *t = g_edid + 54;
+	uint64_t t = (uint64_t)(m->ha + m->hfp + m->hsw + m->hbp) * (m->va + m->vfp + m->vsw + m->vbp);
+	return t ? (unsigned)(((uint64_t)m->pclk * 1000000 + t / 2) / t) : 0;
+}
+
+static bool dtd_vmode(const uint8_t *t, struct vmode *m)
+{
 	unsigned pclk = (unsigned)(t[0] | t[1] << 8) * 10;
 	unsigned ha = t[2] | (t[4] & 0xf0) << 4, hb = t[3] | (t[4] & 0x0f) << 8;
 	unsigned va = t[5] | (t[7] & 0xf0) << 4, vb = t[6] | (t[7] & 0x0f) << 8;
 	unsigned hfp = t[8] | ((t[11] >> 6) & 3) << 8, hsw = t[9] | ((t[11] >> 4) & 3) << 8;
 	unsigned vfp = (t[10] >> 4) | ((t[11] >> 2) & 3) << 4, vsw = (t[10] & 0xf) | (t[11] & 3) << 4;
-	say("  EDID preferred timing: %u kHz h %u+%u+%u+%u v %u+%u+%u+%u flags %02x", pclk, ha, hfp, hsw, hb - hfp - hsw, va, vfp,
-	    vsw, vb - vfp - vsw, t[17]);
-	if (pclk && ha == 1920 && va == 1080 && !(t[17] & 0x80) && hb > hfp + hsw && vb > vfp + vsw && pclk <= 150000) {
-		m.pclk = pclk;
-		m.hfp = hfp; m.hsw = hsw; m.hbp = hb - hfp - hsw;
-		m.vfp = vfp; m.vsw = vsw; m.vbp = vb - vfp - vsw;
-		if (((t[17] >> 3) & 3) == 3) {
-			m.vpos = (t[17] & 4) != 0;
-			m.hpos = (t[17] & 2) != 0;
-		}
-		say("  mode: the EDID's preferred 1920x1080 timing");
-	} else {
-		say("  mode: preferred timing is not plain 1080p60: using CEA 1920x1080@60");
+	if (!pclk || !ha || !va || (t[17] & 0x80) || hb <= hfp + hsw || vb <= vfp + vsw)
+		return false;
+	*m = (struct vmode){ pclk, ha, hfp, hsw, hb - hfp - hsw, va, vfp, vsw, vb - vfp - vsw, true, true };
+	if (((t[17] >> 3) & 3) == 3) {
+		m->vpos = (t[17] & 4) != 0;
+		m->hpos = (t[17] & 2) != 0;
 	}
+	return true;
+}
+
+static uint64_t dp_cap_kbps(void)
+{
+	unsigned rc = g_dpcd_ok ? g_dpcd[1] : 0x14;
+	if (g_ext_ok && g_ext[1] > rc)
+		rc = g_ext[1];
+	unsigned rate = rc >= 0x1e ? 810000 : rc >= 0x14 ? 540000 : rc >= 0x0a ? 270000 : 162000;
+	return (uint64_t)rate * 8 * dp_lanes_now();
+}
+
+static void dmode_add(struct dmode *d, unsigned *n, unsigned max, const struct vmode *m, bool pref, const char *src,
+    uint64_t cap)
+{
+	unsigned mhz = vmode_mhz(m);
+	const char *why = NULL;
+	if (m->pclk > o_maxpclk)
+		why = "pixel clock above maxpclk";
+	else if ((uint64_t)m->pclk * 24 > cap)
+		why = "too fast for the link";
+	else if ((uint64_t)m->ha * m->va * 4 > DP_BUF_BYTES || m->ha > 4096 || m->va > 4096)
+		why = "larger than the DP buffer";
+	else if (mhz < 24000 || mhz > 240000)
+		why = "refresh out of range";
+	if (why) {
+		say("    %ux%u @%u.%03u Hz (%s, %u kHz): not usable, %s", m->ha, m->va, mhz / 1000, mhz % 1000, src, m->pclk, why);
+		return;
+	}
+	for (unsigned i = 0; i < *n; i++)
+		if (d[i].m.ha == m->ha && d[i].m.va == m->va && (d[i].mhz > mhz ? d[i].mhz - mhz : mhz - d[i].mhz) < 500) {
+			d[i].pref |= pref;
+			return;
+		}
+	if (*n < max)
+		d[(*n)++] = (struct dmode){ *m, mhz, pref, src };
+}
+
+static unsigned dmodes_collect(struct dmode *d, unsigned max)
+{
+	unsigned n = 0;
+	uint64_t cap = dp_cap_kbps();
+	if (!g_edid_ok)
+		return 0;
+	say("  usable modes (link %llu Mb/s for pixels, maxpclk %u kHz):", (unsigned long long)(cap / 1000), o_maxpclk);
+	struct vmode m;
+	for (unsigned dd = 54; dd <= 108; dd += 18)
+		if (dtd_vmode(g_edid + dd, &m))
+			dmode_add(d, &n, max, &m, dd == 54, dd == 54 ? "EDID preferred" : "EDID detailed", cap);
+	const uint8_t *x = g_edid + 128;
+	if (g_edid[126] && x[0] == 0x02) {
+		for (unsigned p = 4; p < x[2] && p < 127;) {
+			unsigned tag = x[p] >> 5, len = x[p] & 31;
+			if (tag == 2)
+				for (unsigned j = 1; j <= len && p + j < 127; j++) {
+					unsigned b = x[p + j], vic = (b >= 129 && b <= 192) ? (b & 0x7f) : b;
+					for (unsigned k = 0; k < sizeof(cea_full) / sizeof(cea_full[0]); k++)
+						if (cea_full[k].vic == vic) {
+							m = (struct vmode){ cea_full[k].pclk, cea_full[k].ha, cea_full[k].hfp, cea_full[k].hsw,
+							    cea_full[k].hbp, cea_full[k].va, cea_full[k].vfp, cea_full[k].vsw, cea_full[k].vbp,
+							    true, true };
+							dmode_add(d, &n, max, &m, false, "CTA VIC", cap);
+						}
+				}
+			p += len + 1;
+		}
+		for (unsigned dd = x[2]; dd >= 4 && dd + 18 <= 127; dd += 18)
+			if (dtd_vmode(x + dd, &m))
+				dmode_add(d, &n, max, &m, false, "CTA detailed", cap);
+	}
+	for (unsigned i = 0; i < n; i++)
+		say("    %ux%u @%u.%03u Hz, %u kHz (%s)%s", d[i].m.ha, d[i].m.va, d[i].mhz / 1000, d[i].mhz % 1000, d[i].m.pclk,
+		    d[i].src, d[i].pref ? ", the EDID's preferred" : "");
+	return n;
+}
+
+static struct vmode pick_mode(bool push)
+{
+	struct vmode m = { 148500, 1920, 88, 44, 148, 1080, 4, 5, 36, true, true };  /* CEA-861 VIC 16, 1080p60 */
+	g_mode_mhz = vmode_mhz(&m);
+	struct dmode d[32];
+	unsigned n = dmodes_collect(d, 32);
+	if (!n) {
+		say("  mode: no usable EDID mode, CEA 1920x1080@60");
+		return m;
+	}
+	/* the default: the preferred resolution at its highest usable refresh, else the largest, then fastest */
+	int def = -1;
+	for (unsigned i = 0; i < n; i++)
+		if (d[i].pref)
+			for (unsigned j = 0; j < n; j++)
+				if (d[j].m.ha == d[i].m.ha && d[j].m.va == d[i].m.va && (def < 0 || d[j].mhz > d[def].mhz))
+					def = (int)j;
+	if (def < 0)
+		for (unsigned j = 0; j < n; j++) {
+			uint64_t a = (uint64_t)d[j].m.ha * d[j].m.va, b = def < 0 ? 0 : (uint64_t)d[def].m.ha * d[def].m.va;
+			if (def < 0 || a > b || (a == b && d[j].mhz > d[def].mhz))
+				def = (int)j;
+		}
+	int pick = def;
+	unsigned ww = 0, wh = 0, wmhz = 0;
+	char want[64] = { 0 };
+	size_t wl = sizeof(want) - 1;
+	if (o_mode && sscanf(o_mode, "%ux%u@%u", &ww, &wh, &wmhz) >= 2) {
+		wmhz = wmhz ? wmhz * 1000 : 0;
+		say("  mode= asks for %ux%u @%u Hz", ww, wh, wmhz / 1000);
+	} else if (o_retime && !sysctlbyname("kern.sweet_fb_dp_want", want, &wl, NULL, 0)) {
+		unsigned id;
+		if (sscanf(want, "%u %u %u %u", &id, &ww, &wh, &wmhz) != 4 || !id)
+			ww = wh = wmhz = 0;
+		else
+			say("  retime: WindowServer asked for mode %u, %ux%u @%u.%03u Hz", id, ww, wh, wmhz / 1000, wmhz % 1000);
+	}
+	if (ww && wh) {
+		int best = -1;
+		for (unsigned j = 0; j < n; j++) {
+			if (d[j].m.ha != ww || d[j].m.va != wh)
+				continue;
+			unsigned dj = wmhz ? (d[j].mhz > wmhz ? d[j].mhz - wmhz : wmhz - d[j].mhz) : 0;
+			unsigned db = best < 0 ? ~0u : wmhz ? (d[best].mhz > wmhz ? d[best].mhz - wmhz : wmhz - d[best].mhz) : 0;
+			if (best < 0 || dj < db || (!wmhz && d[j].mhz > d[best].mhz))
+				best = (int)j;
+		}
+		if (best >= 0)
+			pick = best;
+		else
+			say("  that mode is not usable here: the default instead");
+	}
+	if (push) {
+		char list[32 * 24] = { 0 };
+		int at = 0;
+		for (unsigned j = 0; j < n && at < (int)sizeof(list) - 24; j++)
+			at += snprintf(list + at, sizeof(list) - (size_t)at, "%s%ux%u@%u%s", j ? " " : "", d[j].m.ha, d[j].m.va,
+			    d[j].mhz, (int)j == def ? "*" : "");
+		if (sysctlbyname("kern.sweet_fb_dp_modes", NULL, NULL, list, strlen(list) + 1))
+			say("  kern.sweet_fb_dp_modes: %s (an older kernel: macOS sees one mode)", strerror(errno));
+		else
+			say("  kernel: %u modes offered to macOS (%s)", n, list);
+	}
+	m = d[pick].m;
+	g_mode_mhz = d[pick].mhz;
+	say("  mode: %ux%u @%u.%03u Hz, %u kHz (%s)%s", m.ha, m.va, g_mode_mhz / 1000, g_mode_mhz % 1000, m.pclk, d[pick].src,
+	    pick == def ? ", the default" : "");
 	return m;
 }
 
@@ -3522,10 +3817,27 @@ static bool dock_path(const struct vmode *m, unsigned lanes, uint32_t src, unsig
 	return true;
 }
 
+static void undock_hw(void);
 static int undock(void)
 {
 	int zero = 0;
 	(void)sysctlbyname("kern.sweet_fb_dp_on", NULL, NULL, &zero, sizeof(zero));
+	undock_hw();
+	/* 2026-12-09: a standalone "dpaux undock" (o_nopause unset) restarted the never-paused panel and froze it:
+	 * the panel is only ever restarted when this same run paused it */
+	if (o_nopause || !g_panel_paused) {
+		usleep(100000);
+		bool mv = intf1_moving("panel (never paused)");
+		say("  DSI STATUS %08x FIFO %08x INTR %08x; panel %s", rd(DSI0 + 0x008), rd(DSI0 + 0x00c), rd(MDPB + 0x014),
+		    mv ? "refreshing" : "NOT refreshing");
+		return mv ? 0 : 1;
+	}
+	return panel_resume() ? 0 : 1;
+}
+
+/* the DP path's hardware off (undock, and the start of a retime: the kernel keeps the DP desktop meanwhile) */
+static void undock_hw(void)
+{
 	step("DP path off: INTF0 timing off, CTL1 without INTF0 (flushed), INTF0 unbound");
 	wr(M_INTF0 + 0x000, 0);
 	usleep(20000);
@@ -3537,17 +3849,6 @@ static int undock(void)
 	wr(M_INTF0 + 0x25c, (rd(M_INTF0 + 0x25c) & ~0xfu) | 0xfu);
 	wr(MDPB + 0x460, 0);                                    /* DP_PHY_INTF_SEL back to the boot value */
 	link_off("undock");
-
-	/* 2026-12-09: a standalone "dpaux undock" (o_nopause unset) restarted the never-paused panel and froze it:
-	 * the panel is only ever restarted when this same run paused it */
-	if (o_nopause || !g_panel_paused) {
-		usleep(100000);
-		bool mv = intf1_moving("panel (never paused)");
-		say("  DSI STATUS %08x FIFO %08x INTR %08x; panel %s", rd(DSI0 + 0x008), rd(DSI0 + 0x00c), rd(MDPB + 0x014),
-		    mv ? "refreshing" : "NOT refreshing");
-		return mv ? 0 : 1;
-	}
-	return panel_resume() ? 0 : 1;
 }
 
 /* dpaux smmu [resume]: is the display engine's memory path stalled by an SMMU fault? apps SMMU (MMU-500) at 0x15000000:
@@ -3731,7 +4032,7 @@ static bool main_link(int cc2)
 		say("  unknown rate=%s (rbr hbr hbr2 hbr3 auto)", o_rate);
 		return false;
 	}
-	struct vmode m = pick_mode();
+	struct vmode m = pick_mode(o_dock);
 	step("DPCD 0x600 = 1 (sink power D0)");
 	int e = dpcd_w1(0x600, 1);
 	usleep(100000);                                         /* a sink coming out of D3 (our link_off) needs time */
@@ -3802,6 +4103,13 @@ static bool main_link(int cc2)
 			size_t len = sizeof(status);
 			unsigned mode, w, h, pitch;
 			unsigned long long pa;
+			/* 2026-12-14: the kernel lays its DP buffers out for this mode (kern.sweet_fb_dp then shows them) */
+			if (!o_border && o_nopause && o_notpg) {
+				char km[48];
+				snprintf(km, sizeof(km), "%u %u %u", m.ha, m.va, g_mode_mhz);
+				if (sysctlbyname("kern.sweet_fb_dp_mode", NULL, NULL, km, strlen(km) + 1))
+					say("  kern.sweet_fb_dp_mode %s: %s (an older kernel: 1920x1080 only)", km, strerror(errno));
+			}
 			bool desktop = !o_border && o_nopause && o_notpg &&
 			    !sysctlbyname("kern.sweet_fb_dp", status, &len, NULL, 0) &&
 			    strstr(status, " dma0") && sscanf(status, "mode %u w %u h %u pitch %u pa0 %llx",
@@ -3924,6 +4232,10 @@ int main(int argc, char **argv)
 			cc2 = atoi(a) == 2;
 		else if (v && !strncmp(a, "rate=", 5))
 			o_rate = v + 1;
+		else if (v && !strncmp(a, "mode=", 5))
+			o_mode = v + 1;
+		else if (v && !strncmp(a, "maxpclk=", 8))
+			o_maxpclk = (unsigned)strtoul(v + 1, NULL, 0);
 		else if (v && !strncmp(a, "lanes=", 6))
 			o_lanes = (unsigned)strtoul(v + 1, NULL, 0);
 		else if (v && !strncmp(a, "tpg=", 4))
@@ -3978,6 +4290,32 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	say("plug orientation: CC%d", cc2 ? 2 : 1);
+	/*
+	 * 2026-12-14: dpaux retime [opts]: the docked monitor to the mode WindowServer picked (kern.sweet_fb_dp_want),
+	 * or to mode=WxH@Hz. The kernel holds its DP frames (kern.sweet_fb_dp_mode written while on), the DP path goes
+	 * off, then the dock runs again with the new timing; the panel is never shown and WindowServer is not told.
+	 */
+	o_retime = !strcmp(cmd, "retime");
+	if (o_retime) {
+		char want[64] = { 0 }, km[48];
+		size_t wl = sizeof(want) - 1;
+		unsigned id = 0, ww = 0, wh = 0, wmhz = 0;
+		if (o_mode && sscanf(o_mode, "%ux%u@%u", &ww, &wh, &wmhz) == 3)
+			wmhz *= 1000;
+		else if (sysctlbyname("kern.sweet_fb_dp_want", want, &wl, NULL, 0) ||
+		    sscanf(want, "%u %u %u %u", &id, &ww, &wh, &wmhz) != 4 || !id) {
+			say("retime: no mode asked for (kern.sweet_fb_dp_want %s) and no mode=: nothing to do", want);
+			return 0;
+		}
+		snprintf(km, sizeof(km), "%u %u %u", ww, wh, wmhz);
+		step("retime: kernel holds the DP frames (kern.sweet_fb_dp_mode while on)");
+		if (sysctlbyname("kern.sweet_fb_dp_mode", NULL, NULL, km, strlen(km) + 1)) {
+			say("  kern.sweet_fb_dp_mode %s: %s: stopping", km, strerror(errno));
+			return 1;
+		}
+		undock_hw();
+		o_nopause = o_notpg = true;     /* as the dock daemon docks */
+	}
 	probe();
 	if (!strcmp(cmd, "probe"))
 		return 0;
@@ -4006,8 +4344,9 @@ int main(int argc, char **argv)
 	if (!aux_init())
 		return 1;
 	dpcd_edid();
+	modes_write();                                  /* 2026-12-11: /var/local/dp/modes.txt for the dock daemon */
 	o_desktop = !strcmp(cmd, "desktop");
-	o_dock = !strcmp(cmd, "dock");
+	o_dock = !strcmp(cmd, "dock") || o_retime;
 	if (!strcmp(cmd, "link") || o_desktop || o_dock)
 		return main_link(cc2) ? 0 : 1;
 	say("==== dpaux done ====");

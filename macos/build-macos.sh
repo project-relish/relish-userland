@@ -59,3 +59,7 @@ echo out/macos/sweet-usbhidd
 $CC -o out/macos/rebootbl jb/rebootbl.c
 codesign -f -s - out/macos/rebootbl
 echo out/macos/rebootbl
+# 2026-12-11: dpaux (usb/dpaux.c: DP alt mode, dock/undock, EDID modes) for relish-dockd (dock/)
+$CC -Wno-unused-parameter -Wno-sign-compare -o out/macos/dpaux usb/dpaux.c wland/pmem.c -Iwland -Iusb
+codesign -f -s - out/macos/dpaux
+echo out/macos/dpaux
