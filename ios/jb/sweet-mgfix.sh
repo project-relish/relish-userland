@@ -26,7 +26,7 @@ if [ -f $mark ] && [ ! $cache -nt $mark ]; then echo "$(now) cache unchanged, no
 pause 5	# let MobileGestalt finish writing a new cache
 $mg setstr WifiVendor USI
 for k in HasBaseband cellular-data telephony CellularTelephonyCapability DeviceSupportsHaptics \
-	DeviceSupportsClosedLoopHaptics ringer-switch; do $mg setbool $k true; done
+	DeviceSupportsClosedLoopHaptics ringer-switch DeviceSupportsTapToWake; do $mg setbool $k true; done
 $mg setint ArtworkTraits/ArtworkDeviceSubType 1792
 $mg setint ArtworkTraits/ArtworkDeviceScaleFactor 2
 : > $mark	# creates it / sets its mtime to now

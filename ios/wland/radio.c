@@ -24,6 +24,7 @@
 #include <CommonCrypto/CommonSymmetricKeywrap.h>
 #include "pmem.h"
 #include "link.h"
+#include "smmulock.h"
 #include "radio.h"
 
 #define LOG(fmt, ...)	printf("[%6llu] radio: " fmt "\n", (unsigned long long)link_ms(), ##__VA_ARGS__)
@@ -93,7 +94,7 @@ static int sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
  * 2026-11-28: also hotdogg's PCIe RC1 (SDX55 MHI), whose SIDs 0x1e00..0x1e0f the bootloader leaves unmatched while
  * sCR0.USFCFG makes unmatched streams fault.
  */
-int smmu_identity(const char *name, uint32_t sid, uint32_t sid_mask)
+static int smmu_identity_locked(const char *name, uint32_t sid, uint32_t sid_mask)
 {
 	int ok;
 	uint64_t s = SMMU_PA;
@@ -157,6 +158,14 @@ int smmu_identity(const char *name, uint32_t sid, uint32_t sid_mask)
 	printf("smmu: %s %#x/%#x -> CB%d via SMR%d: SMR %08x S2CR %08x SCTLR %08x CBAR %08x -> %s\n", name, sid,
 	       sid_mask, cb, slot, smr, s2cr, rd32(cbp), rd32(gr1 + 4 * cb), ok ? "ok" : "NOT as written");
 	return ok ? 0 : -1;
+}
+
+int smmu_identity(const char *name, uint32_t sid, uint32_t sid_mask)
+{
+	const int lock = smmu_lock();		/* not beside slpid's or adspd's claim */
+	const int rc = smmu_identity_locked(name, sid, sid_mask);
+	smmu_unlock(lock);
+	return rc;
 }
 
 int smmu_wlan_identity(void)

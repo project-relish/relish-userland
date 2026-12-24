@@ -268,7 +268,9 @@ int link_poll(unsigned ms)
 		if (link_idle)
 			link_idle();
 		if (ms)
-			delay_ms(ms >= 100 ? link_nap() : 20);	/* short waits now poll at 20 ms, not 1 ms */
+			/* short waits poll at 20 ms, but link_poll(1) at 1 ms: those are the waits of the bring-up for an answer due at
+			 * once (an intent for each of 378 pieces of the WLAN firmware: 9.4 of the transfer's 15 s, 2026-12-24) */
+			delay_ms(ms >= 100 ? link_nap() : ms == 1 ? 1 : 20);
 	} while (now_ms() < end);
 	return n;
 }

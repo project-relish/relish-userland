@@ -33,6 +33,9 @@
 #include <sys/stat.h>
 #include <net/if.h>
 #include <dirent.h>
+#include "dsplock.h"
+#include "smmulock.h"
+#include "bootprio.h"
 #include "edge.h"
 #include "../audio/sweetpcm.h"
 #include "../wland/link.h"
@@ -796,6 +799,123 @@ static int hid_orient_from(const float g[3])
 	return x > 0 ? 4 : 3;
 }
 
+/*
+ * 2026-12-24, device motion (fusion.h): CoreMotion's Level, Compass and game motion come from finished six- and nine-axis reports,
+ * which the kernel (relish60) sends on as HID vendor events. kern.sweet_hid_motion_want is the shortest interval (us) an app
+ * asked any motion service for, 0 for none: it sets how fast the DSP samples, 20 Hz when nobody asks.
+ */
+#include "fusion.h"
+#include "raise.h"
+#define MAG_FILE	"/var/local/sensors-mag.cal"
+struct sweet_motion_report {
+	uint32_t slot, len;
+	uint64_t ts;
+	uint8_t d[112];
+};
+static struct fusion fus;
+static uint64_t fus_ts;
+static int report_off;
+
+static void mag_load(void)
+{
+	float b[3];
+	FILE *f = fopen(MAG_FILE, "r");
+	fus_init(&fus);
+	if (!f)
+		return;
+	if (fscanf(f, "%f %f %f", &b[0], &b[1], &b[2]) == 3 && fus_len(b) < 2000) {
+		fus_mag_offset(&fus, b, 1);
+		printf("motion: compass offset of an earlier run: %.1f %.1f %.1f uT\n", b[0], b[1], b[2]);
+	}
+	fclose(f);
+}
+
+static void mag_save(void)
+{
+	FILE *f = fopen(MAG_FILE ".new", "w");
+	printf("motion: compass calibrated: offset %.1f %.1f %.1f uT, field %.1f uT\n", fus.magb[0], fus.magb[1], fus.magb[2], fus.magr);
+	if (!f)
+		return;
+	fprintf(f, "%f %f %f\n", fus.magb[0], fus.magb[1], fus.magb[2]);
+	if (fclose(f) == 0)
+		rename(MAG_FILE ".new", MAG_FILE);
+}
+
+static void report_send(uint32_t slot, unsigned len, struct sweet_motion_report *r, uint64_t ts)
+{
+	if (!len || report_off) {
+		r->len = 0;
+		return;
+	}
+	r->slot = slot;
+	r->len = len;
+	r->ts = ts;
+	if (sysctlbyname("kern.sweet_hid_motion_report", NULL, NULL, r, sizeof(*r)) != 0 && errno != ENXIO) {
+		printf("motion: kern.sweet_hid_motion_report: %s; no Level or Compass (needs relish60)\n", strerror(errno));
+		report_off = 1;
+	}
+}
+
+/* raise to wake (raise.h), once per accelerometer sample; the kernel says when the display is off (relish62) */
+static struct raise raise_st;
+static void raise_put(void)
+{
+	static struct sweet_motion_report r;
+	static uint64_t poll_at;
+	static int have = 1;
+	static unsigned wakes;
+	const uint64_t ms = edge_ms();
+	if (!have)
+		return;
+	if (ms - poll_at >= 100) {
+		int off = 0;
+		size_t n = sizeof(off);
+		poll_at = ms;
+		if (sysctlbyname("kern.sweet_display_off", &off, &n, NULL, 0) != 0) {
+			printf("raise: no kern.sweet_display_off: no raise to wake (needs relish62)\n");
+			have = 0;
+			return;
+		}
+		raise_display(&raise_st, off != 0, ms);
+	}
+	if (!raise_step(&raise_st, fus.acc, fus_len(fus.w), ms))
+		return;
+	const uint64_t now = mach_absolute_time();
+	r.slot = 1;			/* FF0C/3, the wake gesture service */
+	r.len = raise_report(r.d, now);
+	r.ts = now;
+	const int e = sysctlbyname("kern.sweet_hid_motion_report", NULL, NULL, &r, sizeof(r)) != 0 ? errno : 0;
+	if (wakes++ < 200)
+		printf("raise: raised, display off for %.1f s, up %.2f %.2f %.2f: %s\n", (double)(ms - raise_st.off_ms) / 1000, fus.acc[0], fus.acc[1],
+		       fus.acc[2], e ? strerror(e) : "sent");
+}
+
+static void motion_put(struct sns_sensor *t)
+{
+	static struct sweet_motion_report r;
+	if (t->nv < 3)
+		return;
+	if (!strcmp(t->type, "accel")) {
+		fus_accel(&fus, t->v);
+		raise_put();
+	} else if (!strcmp(t->type, "mag")) {
+		fus_mag(&fus, t->v);
+		if (fus.new_fit) {
+			fus.new_fit = false;
+			mag_save();
+		}
+	} else if (!strcmp(t->type, "gyro")) {
+		const float dt = fus_ts && t->ts > fus_ts ? (float)(t->ts - fus_ts) / 19200000.0f : 0;
+		const uint64_t now = mach_absolute_time();
+		fus_ts = t->ts;
+		fus_gyro(&fus, t->v, dt);
+		report_send(3, fus_report6(&fus, r.d), &r, now);	/* FF0C/5 */
+		if (r.len == 60)		/* the same report for FF0C/26: the lock screen's parallax ("6AxisAlwaysOnSPU") */
+			report_send(6, 60, &r, now);
+		report_send(2, fus_report9(&fus, r.d), &r, now);	/* FF0C/4 */
+	}
+}
+
 static void sns_hid_put(struct sns_sensor *t)
 {
 	bool scalar = !strcmp(t->type, "ambient_light") || !strcmp(t->type, "proximity");
@@ -898,8 +1018,9 @@ static int sns_send(uint64_t lo, uint64_t hi, uint32_t msg_id, const struct pb *
 	qmi_tlv(&q, 0x01, v, (uint16_t)(2 + m.n));
 	qmi_tlv_u8(&q, 0x10, 1);	/* use_jumbo_report */
 	size_t n = qmi_finish(&q);
-	printf("sns: > request msg %u to suid %016llx%016llx (%zu bytes)\n", msg_id, (unsigned long long)hi,
-	       (unsigned long long)lo, m.n);
+	if (msg_id != 512 || sns_ntab == 0)	/* the daemon asks for sensors once a second */
+		printf("sns: > request msg %u to suid %016llx%016llx (%zu bytes)\n", msg_id, (unsigned long long)hi,
+		       (unsigned long long)lo, m.n);
 	return qrtr_tx(QRTR_TYPE_DATA, SNS_PORT, sns_node, sns_port, q.b, (uint32_t)n);
 }
 
@@ -916,7 +1037,7 @@ static void sns_enable(uint64_t lo, uint64_t hi, float hz)
 	for (unsigned i = 0; i < sns_ntab; i++) {
 		struct sns_sensor *t = &sns_tab[i];
 		if (!t->found || t->lo != lo || t->hi != hi) continue;
-		if (!strcmp(t->type, "ambient_light") || !strcmp(t->type, "proximity")) {
+		if (!strcmp(t->type, "ambient_light") || !strcmp(t->type, "proximity") || !strcmp(t->type, "mag_cal")) {
 			/* SNS_STD_SENSOR_MSGID_SNS_STD_ON_CHANGE_CONFIG (514) has no payload. */
 			struct pb empty = { .n = 0 };
 			(void)sns_send(lo, hi, 514, &empty);
@@ -970,7 +1091,8 @@ static void sns_event(const uint8_t *e, size_t en)
 					}
 			}
 		}
-		printf("sns: < suid event for \"%s\" (%zu bytes)\n", type, pln);
+		if (sns_ntab == 0)
+			printf("sns: < suid event for \"%s\" (%zu bytes)\n", type, pln);
 		return;
 	}
 	if (msg_id == 769 || msg_id == 1031) {		/* sns_proximity_event / recurrent */
@@ -988,6 +1110,7 @@ static void sns_event(const uint8_t *e, size_t en)
 			t->ts = ts;
 			t->v[0] = prox_type == 1 ? 1.0f : 0.0f;
 			t->v[1] = (float)raw;
+			raise_st.covered = prox_type == 1;
 			t->status = (uint32_t)status;
 			t->nv = 2;
 			sns_file_put(i);
@@ -995,6 +1118,34 @@ static void sns_event(const uint8_t *e, size_t en)
 			break;
 		}
 		sns_samples++;
+		return;
+	}
+	if (msg_id == 1022) {		/* sns_cal_event: bias 1, correction matrix 2, status 3 */
+		float b[3];
+		int nb = 0;
+		uint64_t status = 0;
+		for (size_t i = 0; pl && (k = pb_next(pl + i, pln - i, &f, &wt, &v, &sub, &subn)); i += k) {
+			if (f == 1 && wt == 5 && nb < 3) { uint32_t b32 = (uint32_t)v; memcpy(&b[nb++], &b32, 4); }
+			else if (f == 1 && wt == 2 && sub)
+				for (size_t j = 0; j + 4 <= subn && nb < 3; j += 4) memcpy(&b[nb++], sub + j, 4);
+			else if (f == 3) status = v;
+		}
+		for (unsigned i = 0; i < sns_ntab; i++) {
+			struct sns_sensor *t = &sns_tab[i];
+			/* the plain sensors send this too, with their factory values: not a reading of theirs */
+			if (!t->found || t->lo != sns_cur_lo || t->hi != sns_cur_hi || nb < 3 || strcmp(t->type, "mag_cal"))
+				continue;
+			t->seq++;
+			t->count_window++;
+			t->status = (uint32_t)status;
+			t->nv = 3;
+			memcpy(t->v, b, sizeof(b));
+			if (t->seq <= 3)
+				printf("sns: %s calibration: %.3f %.3f %.3f status %u\n", t->type, b[0], b[1], b[2], t->status);
+			/* the DSP's own hard-iron estimate, until ours or an earlier run's is there */
+			if (status >= 1 && fus.level == 0 && fus_len(b) > 0.1f)
+				fus_mag_offset(&fus, b, 1);
+		}
 		return;
 	}
 	if (msg_id == 1025) {		/* sns_std_sensor_event */
@@ -1020,6 +1171,7 @@ static void sns_event(const uint8_t *e, size_t en)
 			/* SNS standard ALS is lux plus raw ADC; only an optional third field is CCT. */
 			sns_file_put(t2);
 			sns_hid_put(t);
+			motion_put(t);
 		}
 		if (sns_ntab) {		/* the daemon: a summary a minute instead (sns_summary) */
 			sns_samples++;
@@ -1046,6 +1198,8 @@ static void sns_rx(const uint8_t *d, uint32_t n)
 		uint32_t res = 0;
 		t = qmi_get(&m, 0x02, &l);
 		(void)qmi_get_u32(&m, 0x11, &res);
+		if (sns_ntab && res == 0 && t && l >= 4 && !(t[0] | t[1]))
+			return;
 		printf("sns: < response to msg %#x: qmi result %u error %u, sns result %u\n", m.id, t && l >= 4 ? t[0] | t[1] << 8 : 0xffff,
 		       t && l >= 4 ? t[2] | t[3] << 8 : 0xffff, res);
 		return;
@@ -1745,7 +1899,7 @@ static const uint16_t adsp_sids[] = { 0x5a1, 0x5a2, 0x5a3 };	/* the live DT's "s
 static const uint16_t adsp_sids[] = { 0x1b21, 0x1b23, 0x1b24, 0x1b25, 0x1b2f };
 #endif
 
-static int smmu_adsp_identity(void)
+static int smmu_adsp_identity_locked(void)
 {
 	uint64_t s = SMMU_PA;
 	uint32_t id0 = rd32(s + 0x20), id1 = rd32(s + 0x24);
@@ -1827,6 +1981,14 @@ static int smmu_adsp_identity(void)
 	return smmu_done ? 0 : -1;
 }
 
+static int smmu_adsp_identity(void)
+{
+	const int lock = smmu_lock();		/* not beside wland's or the other DSP's claim */
+	const int rc = smmu_adsp_identity_locked();
+	smmu_unlock(lock);
+	return rc;
+}
+
 /* the IOVA a DSP is given for a physical address: identity, except the SLPI's buffer under translation (below) */
 static uint64_t xl_pa_base, xl_size;
 static int xl_cb = -1;
@@ -1868,7 +2030,7 @@ static int smmu_cbp(uint64_t *gr1, uint64_t *cb0, uint32_t *nsmr, uint32_t *ncb)
 	return (int)psize;
 }
 
-static int smmu_slpi_xlate(uint64_t pa, uint64_t size)
+static int smmu_slpi_xlate_locked(uint64_t pa, uint64_t size)
 {
 	uint64_t s = SMMU_PA, gr1, cb0;
 	uint32_t nsmr, ncb;
@@ -1987,6 +2149,14 @@ static int smmu_slpi_xlate(uint64_t pa, uint64_t size)
 	       (unsigned long long)XL_IOVA, (unsigned long long)(XL_IOVA + size - 1), (unsigned long long)pa,
 	       (unsigned long long)XL_PT_PA);
 	return 0;
+}
+
+static int smmu_slpi_xlate(uint64_t pa, uint64_t size)
+{
+	const int lock = smmu_lock();		/* not beside wland's or the other DSP's claim */
+	const int rc = smmu_slpi_xlate_locked(pa, size);
+	smmu_unlock(lock);
+	return rc;
 }
 
 /* the global fault and each SLPI stream's bank: syndrome and address; cleared after printing */
@@ -2533,7 +2703,9 @@ static void lst_serve(uint32_t handle, unsigned method, const uint8_t *bufs, uin
 				}
 			}
 		}
-		printf("files: fopen%s %s%s%s \"%s\" -> %d%s\n", method == 19 ? "_with_env" : "", env ? env : "",
+		static unsigned refused;	/* the registry tries its temp.json 2500 times a boot; one line is enough */
+		if (r != AEE_EUNSUPPORTED || refused++ == 0)
+			printf("files: fopen%s %s%s%s \"%s\" -> %d%s\n", method == 19 ? "_with_env" : "", env ? env : "",
 		       env ? " " : "", name ? name : "?", mode ? mode : "?", r, r ? "" : " (found)");
 		outs[0] = &fd;
 		olen[0] = 4;
@@ -2793,6 +2965,9 @@ static void jetsam_keep(void)
 }
 #endif
 
+#ifdef SLPI
+static unsigned idle_nap;	/* slpid daemon, once streaming: ms to sleep between looks (relish52: 1 ms looks took 20% of a core) */
+#endif
 static void idle(unsigned ms)
 {
 	uint64_t end = edge_ms() + ms;
@@ -2800,8 +2975,19 @@ static void idle(unsigned ms)
 #ifdef SLPI
 		jetsam_keep();
 		/* 2026-11-30: edge_poll always runs its whole time, so each listener call (one round trip per file read,
-		 * ~1800 for the registry) cost 50 ms: 90 s for the registry. 1 ms turns. */
-		edge_poll(1);
+		 * ~1800 for the registry) cost 50 ms: 90 s for the registry. 1 ms turns.
+		 * 2026-12-24: idle_nap 0 (while the DSP still reads its registry): 1 ms turns made that 28 s, so no wait at all
+		 * until nothing has come for 20 ms, then short ones. */
+		if (idle_nap) {
+			edge_poll(1);
+			delay_ms(idle_nap);
+		} else {
+			static uint64_t last;
+			if (edge_poll(0))
+				last = edge_ms();
+			else if (edge_ms() - last > 20)
+				usleep(500);
+		}
 		smp2p_service();
 		listener_service();
 #else
@@ -3100,7 +3286,10 @@ static int serve(void)
 		printf("serve: boot start in %s s\n", boot);
 		sleep((unsigned)atoi(boot));
 	}
-	if (bring_up(0))
+	(void)dsp_lock("serve", 30);	/* after 30 s go on as before the lock was there */
+	const int up_rc = bring_up(0);
+	dsp_unlock();
+	if (up_rc)
 		return 1;
 	pm_direct_on("adspd: ADSP up");
 	unlink(CMD_FIFO);
@@ -3166,6 +3355,129 @@ static void raise_memlimit(void)
 		perror("memorystatus_control");
 }
 
+#ifdef SLPI
+static double since_boot(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/*
+ * 2026-12-24: when to start the sensor DSP: once wland has the radio up (en0), so Wi-Fi never waits for it and the two never touch
+ * the same hardware at once. relish60 to 63 started it before or beside wland: a crashdump, then a boot without Wi-Fi. If there
+ * is no en0 after 3 min, start all the same: wland is long past its DSP then, and the sensors need no Wi-Fi.
+ */
+#include <sys/resource.h>
+extern int proc_listallpids(void *buffer, int size);
+extern int proc_name(int pid, void *buffer, uint32_t size);
+extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
+/* seconds since process WHO started, -1 when it does not run */
+static double age_of(const char *who)
+{
+	static int pids[4096];
+	const int n = proc_listallpids(pids, sizeof(pids));
+	for (int i = 0; i < n && i < 4096; i++) {
+		char name[64] = "";
+		struct rusage_info_v0 ru;
+		if (pids[i] <= 0 || proc_name(pids[i], name, sizeof(name)) <= 0 || strcmp(name, who) != 0)
+			continue;
+		if (proc_pid_rusage(pids[i], RUSAGE_INFO_V0, (rusage_info_t *)&ru) != 0)
+			return 1000;			/* it runs, how long is not known: too late */
+		mach_timebase_info_data_t tb;
+		mach_timebase_info(&tb);
+		const uint64_t now = mach_absolute_time();
+		return now > ru.ri_proc_start_abstime ? (double)(now - ru.ri_proc_start_abstime) * tb.numer / tb.denom / 1e9 : 0;
+	}
+	return -1;
+}
+
+static void daemon_gate(void)
+{
+	printf("daemon: +%.1f s since boot (this process %.1f s old), wland %.1f s old, en0 %s\n", since_boot(), age_of("slpid"), age_of("wland"),
+	       if_nametoindex("en0") ? "there" : "not there");
+	const double t0 = since_boot();
+	while (!if_nametoindex("en0") && since_boot() - t0 < 180)
+		usleep(100000);
+	usleep(500000);
+	(void)dsp_lock("daemon", 30);
+	boot_prio("daemon", 1);		/* until the listener is up */
+	printf("daemon: +%.1f s since boot: %s, starting the sensor DSP\n", since_boot(), if_nametoindex("en0") ? "Wi-Fi radio up" : "no Wi-Fi in 3 min");
+}
+
+/* the DSP's rate for what apps asked for */
+static float want_hz(void)
+{
+	uint32_t us = 0;
+	size_t n = sizeof(us);
+	const float base = getenv("SLPID_HZ") ? (float)atof(getenv("SLPID_HZ")) : 20.0f;
+	if (sysctlbyname("kern.sweet_hid_motion_want", &us, &n, NULL, 0) != 0 || us == 0)
+		return base;
+	const float hz = us <= 20000 ? 100 : us <= 40000 ? 50 : 20;
+	return hz > base ? hz : base;
+}
+
+/*
+ * Every sensor is turned on as soon as the DSP names it (the first within seconds of its registry being read; one that never
+ * comes used to hold back all the others for 4 minutes), then the stream runs for good.
+ */
+static void daemon_run(void)
+{
+	const uint64_t t0 = edge_ms();
+	uint64_t asked = 0, summary = t0, rate_at = 0;
+	float hz = want_hz();
+	unsigned on = 0, first = 0;
+	for (;;) {
+		const uint64_t now = edge_ms(), up = now - t0;
+		if (on < sns_ntab && up < 240000 && (!asked || now - asked >= (up < 60000 ? 1000 : 15000))) {
+			asked = now;
+			for (unsigned i = 0; i < sns_ntab; i++)
+				if (!sns_tab[i].found) {
+					sns_lookup(sns_tab[i].type);
+					idle(5);
+				}
+		}
+		for (unsigned i = 0; i < sns_ntab; i++) {
+			struct sns_sensor *t = &sns_tab[i];
+			if (!t->found || t->enabled)
+				continue;
+			sns_enable(t->lo, t->hi, hz);
+			t->enabled = 1;
+			on++;
+			printf("daemon: +%.1f s since boot: %s on (%u of %u)\n", since_boot(), t->type, on, sns_ntab);
+		}
+		if (!first && sns_samples) {
+			first = 1;
+			printf("daemon: +%.1f s since boot: first sample\n", since_boot());
+		}
+		if (on && now - rate_at >= 200) {
+			rate_at = now;
+			const float w = want_hz();
+			if (w != hz) {
+				hz = w;
+				printf("daemon: %.0f Hz\n", hz);
+				for (unsigned i = 0; i < sns_ntab; i++) {
+					struct sns_sensor *t = &sns_tab[i];
+					if (t->enabled && (!strcmp(t->type, "accel") || !strcmp(t->type, "gyro") || !strcmp(t->type, "mag")))
+						sns_enable(t->lo, t->hi, !strcmp(t->type, "mag") && hz > 50 ? 50 : hz);
+				}
+			}
+		}
+		/* full speed while the DSP still reads its registry through us, then as slow as the rate allows */
+		idle_nap = on < sns_ntab && up < 60000 ? 0 : hz > 50 ? 6 : hz > 20 ? 10 : 18;
+		idle(50);
+		if (now - summary >= 60000) {
+			summary = now;
+			sns_summary();
+			if (fus.have_q)
+				printf("motion: gyro bias %.4f %.4f %.4f rad/s, compass level %d (%u directions seen, offset %.0f %.0f %.0f, "
+				       "field %.0f uT), heading %.0f\n", fus.bias[0], fus.bias[1], fus.bias[2], fus.level, fus.npts,
+				       fus.magb[0], fus.magb[1], fus.magb[2], fus.magr, fus.have_q9 ? fus_heading(&fus) : -1);
+		}
+	}
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3209,77 +3521,41 @@ int main(int argc, char **argv)
 	/*
 	 * 2026-12-01: slpid daemon (com.sweet.slpid at every boot): SLPI boot, FastRPC attach and the file server (the
 	 * sensors PD's registry, from /var/local/sensors), then the sensors of SLPID_SENSORS (default accel,gyro,mag)
-		 * looked up and streamed at SLPID_HZ (default 20; set it higher for a client that needs it) into /var/run/sweet-sensors.bin, a summary a minute in the
-	 * log. It never exits on its own: the listener has to keep answering the PD. SLPID_BOOT=SECS waits first (the
-	 * job: after Wi-Fi is up). /var/local/slpid.disable: do nothing (a sensor DSP crash can stall the modem).
+		 * looked up and streamed at SLPID_HZ (default 20; faster by itself while an app asks for it) into /var/run/sweet-sensors.bin,
+	 * a summary a minute in the log. It never exits on its own: the listener has to keep answering the PD. When it starts
+	 * the DSP: daemon_gate(). /var/local/slpid.disable: do nothing (a sensor DSP crash can stall the modem).
 	 */
 	if (!strcmp(argv[1], "daemon")) {
 		if (access("/var/local/slpid.disable", F_OK) == 0) {
 			printf("daemon: /var/local/slpid.disable is there: not starting the sensor DSP\n");
 			return 0;
 		}
-		/* 2026-12-01: never beside wland's bring-up: both boot a DSP through SMEM allocations, the QMP mailbox and
-		 * SMP2P with nothing between them, and a SLPI boot 45 s after launch landed in the middle of wland's
-		 * (Wi-Fi did not come up). en0 exists only once wland's radio is up (its HELLO): wait for it (up to
-		 * 10 min; without it, no SLPI at all), then SLPID_BOOT more seconds (default 15). */
-		for (unsigned t = 0; !if_nametoindex("en0"); t++) {
-			if (t == 0)
-				printf("daemon: waiting for wland's Wi-Fi radio (en0)\n");
-			if (t >= 600) {
-				printf("daemon: no en0 after 10 min: not starting the sensor DSP this boot\n");
-				return 0;
-			}
-			sleep(1);
-		}
-		unsigned extra = getenv("SLPID_BOOT") ? (unsigned)atoi(getenv("SLPID_BOOT")) : 15;
-		printf("daemon: Wi-Fi radio up; sensor DSP in %u s\n", extra);
-		sleep(extra);
+		daemon_gate();
+		mag_load();
 		char list[128];
-		snprintf(list, sizeof(list), "%s", getenv("SLPID_SENSORS") ? getenv("SLPID_SENSORS") : "accel,gyro,mag,ambient_light,proximity");
+		snprintf(list, sizeof(list), "%s,mag_cal", getenv("SLPID_SENSORS") ? getenv("SLPID_SENSORS") : "accel,gyro,mag,ambient_light,proximity");
 		for (char *tok = strtok(list, ","); tok && sns_ntab < SNS_MAX; tok = strtok(NULL, ","))
 			snprintf(sns_tab[sns_ntab++].type, sizeof(sns_tab[0].type), "%s", tok);
-		float hz = getenv("SLPID_HZ") ? (float)atof(getenv("SLPID_HZ")) : 20.0f;
 		if (bring_up(0))
 			return 1;
+		printf("daemon: +%.1f s since boot: sensor DSP up\n", since_boot());
 		for (int t = 0; t < 50 && !sns_port; t++)
 			idle(100);
 		for (int t = 0; t < 50 && !edge_ready(CH_RPC); t++)
 			idle(100);
 		if (!sns_port || fastrpc_attach() || listener_start()) {
 			printf("daemon: no sensor client service, or no FastRPC attach/listener: the PD cannot read its registry\n");
+			dsp_unlock();
+			boot_prio("daemon", 0);
+			idle_nap = 18;
 			for (;;)
 				idle(60000);		/* keep answering what can be answered; never boot the SLPI twice */
 		}
+		dsp_unlock();		/* DSP, streams and listener are up; its registry reading (8 s) shares nothing with the others */
+		boot_prio("daemon", 0);
+		printf("daemon: +%.1f s since boot: listener up\n", since_boot());
 		sns_file_open();
-		/* lookups again every 15 s until every sensor is found, for up to 4 min (the registry takes a few s) */
-		unsigned left = sns_ntab;
-		for (unsigned t = 0; t < 2400 && left; t++) {
-			if (t % 150 == 0)
-				for (unsigned i = 0; i < sns_ntab; i++)
-					if (!sns_tab[i].found) {
-						sns_lookup(sns_tab[i].type);
-						idle(20);
-					}
-			idle(100);
-			left = 0;
-			for (unsigned i = 0; i < sns_ntab; i++)
-				left += !sns_tab[i].found;
-		}
-		for (unsigned i = 0; i < sns_ntab; i++)
-			if (sns_tab[i].found) {
-				sns_enable(sns_tab[i].lo, sns_tab[i].hi, hz);
-				sns_tab[i].enabled = 1;
-				idle(50);
-			}
-		printf("daemon: %u of %u sensors active (streaming %.0f Hz; ALS/proximity on-change) into %s\n", sns_ntab - left, sns_ntab, hz, SNS_FILE);
-		for (unsigned i = 0; i < sns_ntab; i++) {
-			if (!strcmp(sns_tab[i].type, "ambient_light")) printf("sensors: als on, %llu samples\n", (unsigned long long)sns_tab[i].seq);
-			else if (!strcmp(sns_tab[i].type, "proximity")) printf("sensors: prox on, %llu samples\n", (unsigned long long)sns_tab[i].seq);
-		}
-		for (;;) {
-			idle(60000);
-			sns_summary();
-		}
+		daemon_run();
 	}
 	/* slpid sns [TYPE] [SECS]: look up a sensor type (default accel) and stream its first sensor at 10 Hz */
 	if (!strcmp(argv[1], "sns")) {

@@ -46,6 +46,7 @@
 #include "smem.h"
 #include "link.h"
 #include "rmtfs.h"
+#include "bootprio.h"
 #include "pdmapper.h"
 #include "tftp.h"
 #include "wlfw.h"
@@ -1088,8 +1089,13 @@ static int net(unsigned secs)
 		printf("net: no pd-mapper/tftp\n");
 	read_conf();
 	uint64_t end = link_ms() + (uint64_t)secs * 1000, stats = link_ms() + 30000;
+	int prio_end = 0;
 	while (!secs || link_ms() < end) {
 		link_poll(100);
+		if (!prio_end && link_ms() > 90000) {	/* no radio by now: do not keep the boot priority for good */
+			prio_end = 1;
+			boot_prio("net", 0);
+		}
 		if (link_ms() > stats) {
 			radio_stats();
 			stats = link_ms() + 30000;
@@ -1098,9 +1104,11 @@ static int net(unsigned secs)
 			continue;
 		if (wlfw_start()) {
 			printf("net: WLFW bring-up failed\n");
+			boot_prio("net", 0);
 		} else if (!getenv("WLAND_NO_RADIO")) {
 			delay_ms(100);	/* topaz: only after mission mode; before it a CE access hangs the bus */
 			int radio_failed = radio_start();
+			boot_prio("net", 0);
 			if (!radio_failed)
 				pm_direct_on("wland: WLFW and radio up");	/* steady-state ring polling only */
 			if (!radio_failed) {
@@ -1129,6 +1137,7 @@ static int up(unsigned secs)
 	/* guacamole: run from autorun.sh too, so raise the jetsam limit here, not only in auto */
 	(void)up_ms();
 	printf("wland up: memory limit 2048 MB -> %d\n", auto_memlimit());
+	boot_prio("up", 1);		/* until the radio is up, or did not come up (net) */
 	if (smmu_wlan_identity())
 		printf("up: no WLAN SMMU stream: the radio will not start\n");
 	/*
