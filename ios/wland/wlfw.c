@@ -13,6 +13,8 @@
 #include "link.h"
 #include "qmi.h"
 #include "scm.h"
+#include "smem.h"
+#include "wifimac.h"
 #include "wlfw.h"
 
 #define IND_REGISTER	0x20
@@ -382,7 +384,9 @@ int wlfw_start(void)
 			return -1;
 		/* cnss-daemon sends the MAC address (0x33) before the cal report: a locally administered one */
 		qmi_start(&q, QMI_REQUEST, 0, MAC_ADDR);
-		static const uint8_t mac[6] = { 0x02, 0x53, 0x57, 0x45, 0x45, 0x01 };	/* guacamole: ADT mac-address-wifi0 */
+		uint8_t mac[6];
+		const char *from = wifi_mac("/var/local/wifi-mac", smem_chip_serial(), mac);
+		printf("wlfw: our address %02x:%02x:%02x:%02x:%02x:%02x (%s)\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], from);
 		qmi_tlv(&q, 0x10, mac, 6);
 		printf("wlfw: mac address -> %d\n", request(&q, &r, 5000));
 		if (!getenv("WLFW_NO_CALREPORT")) {

@@ -133,6 +133,17 @@ int smem_get(unsigned host, unsigned item, uint64_t *pa, uint32_t *size)
 	return -1;
 }
 
+/* struct socinfo (Linux drivers/soc/qcom/socinfo.c): fmt at 0, serial_num at 96 from format 10 on */
+uint32_t smem_chip_serial(void)
+{
+	uint64_t pa;
+	uint32_t sz, fmt;
+	if (smem_get(SMEM_HOST_GLOBAL, 137, &pa, &sz) || sz < 100)
+		return 0;
+	fmt = rd32(pa) & 0xffff;
+	return fmt >= 10 && fmt < 64 ? rd32(pa + 96) : 0;
+}
+
 static int hwlock(void)
 {
 	for (int i = 0; i < 100000; i++) {

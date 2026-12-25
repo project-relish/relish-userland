@@ -31,6 +31,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <net/if.h>
 #include <dirent.h>
 #include "dsplock.h"
@@ -53,8 +54,21 @@
  */
 #define HOST_ADSP	3
 #define PAS_ADSP	12
-#define ADSP_PA		0x91300000ull
-#define ADSP_SIZE	0x01500000ull
+/* pil_slpi_region from each phone's live DT: the 7 Pro's (guacamole: no /sweet-board) is 0x97700000 + 0x1400000, where
+ * hotdogg's address is the middle of its running modem's memory */
+#define ADSP_PA		(board_hotdogg() ? 0x91300000ull : 0x97700000ull)
+#define ADSP_SIZE	(board_hotdogg() ? 0x01500000ull : 0x01400000ull)
+/* kern.sweet_board (relish67+); an older kernel without it only ever ran slpid on hotdogg */
+static int board_hotdogg(void)
+{
+	static int b = -1;
+	if (b < 0) {
+		char n[32] = "";
+		size_t l = sizeof(n) - 1;
+		b = sysctlbyname("kern.sweet_board", n, &l, NULL, 0) != 0 || strcmp(n, "hotdogg") == 0;
+	}
+	return b;
+}
 #define FW_DIR		"/var/local/fw/modem-all"
 #define DSP_NAME	"slpi"
 #define IPC_SMP2P	26

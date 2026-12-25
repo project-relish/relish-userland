@@ -14,6 +14,8 @@ int smem_init(void);
 int smem_get(unsigned host, unsigned item, uint64_t *pa, uint32_t *size);
 /* Allocate (if missing) an item in the partition shared with host; returns its PA. */
 int smem_alloc(unsigned host, unsigned item, uint32_t size, uint64_t *pa);
+/* The chip's own serial number (the bootloader's socinfo, item 137); 0 = not found. */
+uint32_t smem_chip_serial(void);
 void smem_dump(void);
 void smem_list(void);		/* item numbers in the apps-shared and global partitions */
 
