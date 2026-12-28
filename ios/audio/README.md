@@ -12,7 +12,7 @@ the names VirtualAudio knows an iPhone X's built-in audio by (research/audio: th
 |---|---|---|
 | `Speaker` | stereo out 48 kHz s16 + stereo in, volume control | speaker route; samples go to `/var/local/pcm.ring`, consumed by `adspd` and sent through the ADSP ASM stream to QUAT_MI2S and the TFA9874 amps; falls back to `/dev/apollo-audio` or `/dev/hakios-audio` if the ring is absent |
 | `Hawking` | 1-ch silent input | VirtualAudio's mandatory 'vhaw' companion: without it everything stays on Null_Device |
-| `Codec` | 1-ch input with data source `imic` | built-in mic port ('pmbi'); `/dev/hakios-mic` if present, else silence |
+| `Codec` | 4-ch input (the one microphone on each; custom property 'MCCs' says so, or iOS refuses to route recording to it) with data source `imic` | built-in mic port ('pmbi'); samples from `/var/local/mic.ring`, which `adspd` fills from the ADSP while an app listens (`adsp/mic.h`: SLIMbus, the WCD9340 codec, ASM capture; ProjectRelish `scripts/ios/mic-test.sh`, `--apps` records with `rectest`); else `/dev/hakios-mic`, else silence |
 | `Actuator` | 1-ch out | Taptic Engine waveforms; `/dev/hakios-haptic` if present, else not felt; strength % in `/var/local/haptic-strength` (default 100), vibrations (>50 ms: ringtones, charger) in `/var/local/haptic-vibration-strength` (default 1, the softest) |
 
 Replaces our kernel IOAudio2 stand-in (xnu 0226-0235/0254): boot with `sweetaudio=0` (no `sweetaudiotp/term/uid`),

@@ -29,6 +29,8 @@ extern void (*link_idle)(void);	/* called every poll round */
  * a core at idle. WLAND_NAP=0 in the environment: always 1 ms.
  */
 extern unsigned link_activity;
+extern uint32_t link_irq;		/* the interrupts that ended the last wait (bits as named in link_irqs) */
+int link_irqs(const unsigned *more, unsigned n);	/* the modem's doorbell, /dev/wlan and MORE (level) from bit 2 on */
 uint64_t link_ms(void);		/* since the first call */
 int link_up(qrtr_cb_t cb, unsigned timeout_ms);
 int link_poll(unsigned ms);		/* handle what arrived; for ms (0 = just once) */

@@ -50,6 +50,20 @@ void pm_smc(uint64_t x[8]);		/* x0..x7 in, x0..x3 out */
 int pm_list(struct pmem_list *l);
 int pm_rpmh(const char *res, unsigned n, const uint32_t *off, const uint32_t *val);	/* errno or 0 */
 void delay_ms(unsigned ms);
+/*
+ * relish82: wait for the hardware's interrupts instead of asking it every ms. pm_irqs names them (GIC INTIDs: SPI + 32;
+ * from 1024 up soft ones: PM_SOFT_WLAN is /dev/wlan's, others are for pm_poke); bit i of EDGE: id[i] is pulsed. 0: ok;
+ * -1: an older kernel, or refused: go on asking. pm_wait_irq: which came (bits, as named) within MS, 0 none, -1 no
+ * interrupts here. Naming a longer list later (same first one) replaces the list.
+ */
+#define PM_SPI(n)	((n) + 32u)
+#define PM_SOFT_WLAN	2000u
+#define PM_SOFT_ADSPD	2001u
+int pm_irqs(const unsigned *id, unsigned n, uint32_t edge);
+int pm_wait_irq(unsigned ms);
+void pm_irqs_off(const char *why);	/* they do not come: back to asking */
+void pm_poke(unsigned id);		/* any thread: end the wait that named ID */
+int pm_display_off(void);
 /* 2026-11-26: direct mapped access (pmem.c) only after the program says its hardware is up AND PMEM_DIRECT=1 is in the
  * environment; bring-up always goes through the kernel (wland's direct bring-up crash-dumped the SoC). */
 void pm_direct_on(const char *why);

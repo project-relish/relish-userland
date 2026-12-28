@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -610,7 +611,14 @@ int main(int argc, char **argv)
 		if (busy)
 			idle_since = t;
 		else
-			usleep(t - idle_since > 1000 ? 5000 : 500);    /* poll fast while traffic is recent */
+			if (t - idle_since <= 1000) {
+				usleep(500);                    /* poll fast while traffic is recent */
+			} else {
+				/* relish82: bluetoothd's side ends the wait; the controller holds its bytes back meanwhile (RTS) */
+				struct pollfd p = { .fd = m, .events = POLLIN };
+				if (poll(&p, 1, pm_display_off() ? 120 : 5) > 0 && !(p.revents & POLLIN))
+					usleep(5000);
+			}
 		if (t - last_summary >= 60000) {
 			printf("btbridge: %lu commands (%lu answered here), %lu events, ACL %lu in / %lu out, %lu dropped, "
 			    "%lu resyncs\n", cmds, faked, events, acl_in, acl_out, dropped, resyncs);

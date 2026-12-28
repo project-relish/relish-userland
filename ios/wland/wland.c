@@ -42,6 +42,7 @@
 #include <time.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <spawn.h>
 #include "pmem.h"
 #include "smem.h"
 #include "link.h"
@@ -280,6 +281,10 @@ static void smp2p_service(void)
 {
 	uint64_t ip;
 	uint32_t sz, v;
+	static uint64_t looked;
+	if (looked && link_ms() - looked < 50)		/* relish82: its state, not its data: 20 times a second is plenty */
+		return;
+	looked = link_ms() + (link_ms() == 0);
 	if (!smp2p_out_pa && smem_get(SMEM_HOST_MODEM, SMP2P_OUT, &smp2p_out_pa, &sz))
 		return;
 	if (smem_get(SMEM_HOST_MODEM, SMP2P_IN, &ip, &sz) == 0) {
@@ -1062,6 +1067,51 @@ static void net_idle(void)
 	gnss_poll();
 }
 
+/*
+ * relish83: once everything runs: the main supplies from their start-up vote (boot_modem) down to nominal, as Linux drops its proxy
+ * votes, and on hotdogg our end of the link to the SDX55 off (~80 mA), which nothing uses after its SBL; the kernel turns it on again by
+ * itself when it is needed (kern.sweet_pcie1_can_rest). Since 2026-12-27 the SDX55 gets its own firmware first (mdm_rest in mdm.c). /var/local/modem-test (helpers-install.sh --modem-test) keeps it on for one
+ * boot, for `wland mdm-fw`.
+ */
+static void rest_after_start(void)
+{
+	static const char *const rail[] = { "cx.lvl", "mx.lvl" };
+	uint64_t aux;
+	uint32_t len;
+	for (int k = 0; k < 2; k++) {
+		uint32_t i = 0;
+		if (cmddb_aux(rail[k], &aux, &len) || len < 4)
+			continue;
+		while (i + 1 < len / 2 && aux16(aux, i) < 256)
+			i++;
+		vote(rail[k], i);
+	}
+	if (!is_hotdogg())
+		return;
+	if (unlink("/var/local/modem-test") == 0) {
+		printf("up: the link to the SDX55 stays on this time (modem-test)\n");
+		return;
+	}
+	int can = 0;
+	size_t n = sizeof(can);
+	if (sysctlbyname("kern.sweet_pcie1_can_rest", &can, &n, NULL, 0) != 0 || !can)
+		return;
+	/* kernels before relish92 cannot put a running modem to rest: there only the link goes */
+	if (sysctlbyname("kern.sweet_pcie1_rest", &can, &n, NULL, 0) != 0) {
+		mdm_link_off();
+		return;
+	}
+	extern char **environ;
+	char *v[] = { "/var/local/bin/wland", "mdm-rest", NULL };
+	pid_t pid;
+	int e = posix_spawn(&pid, v[0], NULL, NULL, v, environ);
+	if (e) {
+		printf("up: mdm-rest: %s\n", strerror(e));
+		mdm_link_off();
+	} else
+		printf("up: the 5G modem gets its own firmware, then rests (pid %d)\n", (int)pid);
+}
+
 static int net(unsigned secs)
 {
 	if (getenv("WLAND_VERBOSE"))
@@ -1083,6 +1133,7 @@ static int net(unsigned secs)
 	}
 	if (link_up(net_cb, 5000))
 		return -1;
+	(void)link_irqs(NULL, 0);
 	if (rmtfs_init())
 		printf("net: no rmtfs\n");
 	if (pdmapper_init() || tftp_init())
@@ -1090,11 +1141,17 @@ static int net(unsigned secs)
 	read_conf();
 	uint64_t end = link_ms() + (uint64_t)secs * 1000, stats = link_ms() + 30000;
 	int prio_end = 0;
+	uint64_t radio_ms = 0;		/* when the radio came up; 0: not yet, or seen to */
 	while (!secs || link_ms() < end) {
-		link_poll(100);
+		link_poll(prio_end && pm_display_off() ? 400 : 100);
 		if (!prio_end && link_ms() > 90000) {	/* no radio by now: do not keep the boot priority for good */
 			prio_end = 1;
 			boot_prio("net", 0);
+		}
+		struct timespec up;
+		if (radio_ms && link_ms() > radio_ms + 30000 && clock_gettime(CLOCK_MONOTONIC, &up) == 0 && up.tv_sec > 90) {
+			radio_ms = 0;
+			rest_after_start();
 		}
 		if (link_ms() > stats) {
 			radio_stats();
@@ -1113,6 +1170,7 @@ static int net(unsigned secs)
 				pm_direct_on("wland: WLFW and radio up");	/* steady-state ring polling only */
 			if (!radio_failed) {
 				radio_up_mark();
+				radio_ms = link_ms();
 				printf("up: +%ld ms Wi-Fi radio up (wifid joins from here)\n", up_ms());
 			}		/* btbridge waits for this (see radio_up_mark) */
 			if (radio_failed)
@@ -1346,6 +1404,31 @@ int main(int argc, char **argv)
 		cmddb_list();
 	} else if (!strcmp(c, "mdm")) {
 		return mdm_power_on() ? 1 : 0;
+	} else if (!strcmp(c, "mdm-fw")) {
+		return mdm_firmware(0) ? 1 : 0;
+	} else if (!strcmp(c, "mdm-rest")) {
+		return mdm_rest() ? 1 : 0;
+	} else if (!strcmp(c, "mdm-lines")) {
+		int st, ef;
+		mdm_lines(&st, &ef);
+		/* PCIe1 WAKE#, GPIO 104 (north): low when it wants its link back */
+		printf("mdm: its lines: status %d (1: alive), errfatal %d (1: it crashed), wake %d (0: it wants its link)\n", st, ef,
+		    (int)(rd32(0x3900000ull + 104 * 0x1000ull + 4) & 1));
+		return 0;
+	} else if (!strcmp(c, "pcie1-off")) {
+		return mdm_link_off() ? 1 : 0;
+	} else if (!strcmp(c, "level") && argc > 3) {
+		/* a rail's lowest level of at least CORNER (256 nominal, 385: the DSPs' start) */
+		uint64_t aux;
+		uint32_t len, i = 0, min = (uint32_t)strtoul(argv[3], NULL, 0);
+		if (cmddb_aux(argv[2], &aux, &len) || len < 4)
+			return 1;
+		while (i + 1 < len / 2 && aux16(aux, i) < min)
+			i++;
+		printf("%s [%u]=%u: ", argv[2], i, aux16(aux, i));
+		return vote(argv[2], i) ? 1 : 0;
+	} else if (!strcmp(c, "mdm-off")) {
+		return mdm_power_off() ? 1 : 0;
 	} else if (!strcmp(c, "vregs")) {
 		mdm_vregs();
 	} else if (!strcmp(c, "mdm-sbl")) {

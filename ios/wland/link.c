@@ -33,6 +33,8 @@ int verbose_link = 1;
 unsigned link_stats[4];
 void (*link_idle)(void);
 unsigned link_activity;
+uint32_t link_irq = ~0u;
+static int irq_on;
 static uint64_t now_ms(void);
 
 /* how long the idle loop sleeps now: 1 ms while there is traffic, 2 ms after 20 ms without any, 4 ms after 100 ms
@@ -256,6 +258,55 @@ static int rx_one(void)
 	return 1;
 }
 
+int link_irqs(const unsigned *spi, unsigned n)
+{
+	unsigned id[16] = { PM_SPI(449), PM_SOFT_WLAN };	/* sm8150.dtsi glink modem */
+	for (unsigned i = 0; i < n && i < 14; i++)
+		id[2 + i] = PM_SPI(spi[i]);
+	irq_on = pm_irqs(id, 2 + n, 1) == 0;
+	if (!irq_on)
+		link_irq = ~0u;
+	return irq_on ? 0 : -1;
+}
+
+/*
+ * Between two rounds of the main loop. Work in the last round: one more look 1 ms later (a busy link is read in batches, as
+ * before). None: until an interrupt, or the end of link_poll's time, when the timers get their turn.
+ */
+static void link_wait(uint64_t end)
+{
+	static unsigned seen, missed;
+	static int timed_out;
+	const int worked = link_activity != seen;
+	seen = link_activity;
+	if (irq_on && worked && timed_out && ++missed >= 200) {
+		pm_irqs_off("the radio had work without an interrupt 200 times");
+		irq_on = 0;
+	}
+	timed_out = 0;
+	if (!irq_on) {
+		link_irq = ~0u;
+		delay_ms(link_nap());
+		return;
+	}
+	if (worked) {
+		link_irq = ~0u;
+		delay_ms(1);
+		return;
+	}
+	const uint64_t now = now_ms();
+	const int got = pm_wait_irq(end > now ? (unsigned)(end - now) : 1);
+	if (got < 0) {
+		irq_on = 0;
+		link_irq = ~0u;
+		return;
+	}
+	if (got > 0)
+		missed = 0;
+	timed_out = got == 0;
+	link_irq = got ? (uint32_t)got : ~0u;	/* nothing came: look everywhere all the same */
+}
+
 int link_poll(unsigned ms)
 {
 	uint64_t end = now_ms() + ms;
@@ -267,10 +318,12 @@ int link_poll(unsigned ms)
 		}
 		if (link_idle)
 			link_idle();
-		if (ms)
+		if (ms >= 100)
+			link_wait(end);
+		else if (ms)
 			/* short waits poll at 20 ms, but link_poll(1) at 1 ms: those are the waits of the bring-up for an answer due at
 			 * once (an intent for each of 378 pieces of the WLAN firmware: 9.4 of the transfer's 15 s, 2026-12-24) */
-			delay_ms(ms >= 100 ? link_nap() : ms == 1 ? 1 : 20);
+			delay_ms(ms == 1 ? 1 : 20);
 	} while (now_ms() < end);
 	return n;
 }

@@ -26,6 +26,7 @@ static unsigned ipc;
 static uint64_t desc, tx_fifo, rx_fifo;
 static uint32_t tx_len, rx_len;
 static int version_done;
+static int irq_on;
 static struct edge_chan *chan;
 static unsigned nchan;
 static struct { struct edge_chan *c; uint32_t size, iid; int busy; } rintent[MAX_RINTENTS];
@@ -102,8 +103,12 @@ static void rx_peek(void *buf, size_t off, size_t len)
 	if (t >= rx_len)
 		t -= rx_len;
 	uint8_t *b = buf;
+	uint32_t w = 0, at = ~0u;		/* a word at a time, not once for each of its bytes */
 	for (size_t i = 0; i < len; i++) {
-		uint32_t w = rd32(rx_fifo + (t & ~3u));
+		if ((t & ~3u) != at) {
+			at = t & ~3u;
+			w = rd32(rx_fifo + at);
+		}
 		b[i] = (uint8_t)(w >> (8 * (t & 3)));
 		if (++t >= rx_len)
 			t = 0;
@@ -316,17 +321,47 @@ static int rx_one(void)
 	return 1;
 }
 
+/* the DSP's doorbell (sm8150.dtsi glink: ADSP SPI 156, SLPI 170), and pm_poke(PM_SOFT_ADSPD) */
+static void irq_start(unsigned host)
+{
+	const unsigned id[2] = { PM_SPI(host == 3 ? 170u : 156u), PM_SOFT_ADSPD + host };
+	irq_on = pm_irqs(id, 2, 1) == 0;
+}
+
+/* for MS, or until edge_poke() */
 int edge_poll(unsigned ms)
 {
-	uint64_t end = now_ms() + ms;
-	int n = 0;
-	do {
+	uint64_t end = now_ms() + ms, now;
+	static unsigned missed;
+	int n = 0, came = 1;
+	for (;;) {
+		const int before = n;
 		while (rx_one())
 			n++;
-		if (ms)
+		if (irq_on && came == 0 && n != before && ++missed >= 50) {	/* it had written, and the doorbell had not rung */
+			pm_irqs_off("the DSP's doorbell does not come");
+			irq_on = 0;
+		} else if (came > 0 && (came & 1) && n != before) {
+			missed = 0;
+		}
+		now = now_ms();
+		if (now >= end)
+			return n;
+		if (!irq_on) {
 			delay_ms(1);
-	} while (now_ms() < end);
-	return n;
+			came = 1;
+			continue;
+		}
+		came = pm_wait_irq((unsigned)(end - now));
+		if (came < 0) {
+			irq_on = 0;
+			came = 1;
+		} else if (came & 2) {
+			while (rx_one())
+				n++;
+			return n;
+		}
+	}
 }
 
 int edge_ready(const struct edge_chan *c)
@@ -355,6 +390,7 @@ int edge_init(unsigned host, unsigned ipc_bit, struct edge_chan *chans, unsigned
 	wr32(TX_HEAD, 0);
 	printf("glink: host %u desc %llx tx %llx (%u) rx %llx (%u)\n", host, (unsigned long long)desc,
 	       (unsigned long long)tx_fifo, tx_len, (unsigned long long)rx_fifo, rx_len);
+	irq_start(host);
 	fifo_send(GLINK_CMD_VERSION, 1, FEAT_INTENT_REUSE, NULL, 0);
 	return 0;
 }
@@ -479,6 +515,7 @@ int edge_adopt(const char *path, unsigned host, unsigned ipc_bit, struct edge_ch
 		rintent[nrintent].busy = (int)st.ri[i].busy;
 		nrintent++;
 	}
+	irq_start(host);
 	printf("glink: adopted the running edge (host %u, %d remote intents)\n", host, nrintent);
 	return 0;
 }

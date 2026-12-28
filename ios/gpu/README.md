@@ -29,6 +29,12 @@ memory, so `-presentRenderbuffer:` reads the frame back and writes it into the l
 names. `userland/build.sh` builds `out/angle/libsweet-gl.dylib` + `libsweet-glapp.dylib` when `ANGLE_OUT` holds
 ANGLE's `libEGL.dylib` and `libGLESv2.dylib` and `ANGLE_SRC` its checkout (for the Khronos `gl.xml` in `third_party/OpenGL-Registry`; `ANGLE_GLXML` names another).
 
+## iOS's own OpenGL ES, tested (2026-12-25)
+
+`gltest.m` draws 19 small OpenGL ES 1, 2 and 3 pictures: on the Mac as the reference (`ProjectRelish/scripts/ios/gl-reference.sh`), on
+the phone to compare (`gl-test.sh PHONE_IP`), some of them a second time as in a window (stored bottom up). `gl2air.c` / `gl_air.h` turn
+the shaders it captured into AIR with the system's libGLVMPlugin; the Metal frontend has a copy of `gl_air.h` (`OpenGLShaderAir.h`).
+
 ## Origin and licence
 
 `eagl.c`, `gl_osmesa.c` and `redwood_gl.h` are taken from

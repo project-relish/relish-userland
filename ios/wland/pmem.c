@@ -259,6 +259,68 @@ int pm_list(struct pmem_list *l)
 	return ioctl(pm_fd, PMEM_LIST, l);
 }
 
+struct pmem_irqs {
+	uint32_t n, edge, id[16], handle, pad;
+};
+struct pmem_wait {
+	uint32_t handle, us, fired, pad;
+};
+#define PMEM_IRQS	_IOWR('P', 7, struct pmem_irqs)
+#define PMEM_WAIT	_IOWR('P', 8, struct pmem_wait)
+#define PMEM_POKE	_IOW('P', 9, uint32_t)
+static int irq_handle = -1;
+
+int pm_irqs(const unsigned *id, unsigned n, uint32_t edge)
+{
+	struct pmem_irqs q = { .n = n, .edge = edge };
+	if (n > 16 || getenv("PMEM_NO_IRQ"))
+		return -1;
+	for (unsigned i = 0; i < n; i++)
+		q.id[i] = id[i];
+	if (ioctl(pm_fd, PMEM_IRQS, &q) < 0) {
+		printf("irq: waiting for interrupt %u: %s; asking every ms instead\n", id[0], strerror(errno));
+		irq_handle = -1;
+		return -1;
+	}
+	irq_handle = (int)q.handle;
+	printf("irq: waiting for %u interrupts from %u on\n", n, id[0]);
+	return 0;
+}
+
+int pm_wait_irq(unsigned ms)
+{
+	if (irq_handle < 0)
+		return -1;
+	struct pmem_wait w = { .handle = (uint32_t)irq_handle, .us = ms * 1000 };
+	if (ioctl(pm_fd, PMEM_WAIT, &w) < 0) {
+		if (errno == EINTR)
+			return 0;
+		pm_irqs_off(strerror(errno));
+		return -1;
+	}
+	return (int)(w.fired & 0x7fffffffu);
+}
+
+void pm_irqs_off(const char *why)
+{
+	if (irq_handle >= 0)
+		printf("irq: %s: asking every ms again\n", why);
+	irq_handle = -1;
+}
+
+void pm_poke(unsigned id)
+{
+	uint32_t v = id;
+	(void)ioctl(pm_fd, PMEM_POKE, &v);
+}
+
+int pm_display_off(void)
+{
+	int v = 0;
+	size_t n = sizeof(v);
+	return sysctlbyname("kern.sweet_display_off", &v, &n, NULL, 0) == 0 && v == 1;
+}
+
 void delay_ms(unsigned ms)
 {
 	usleep(ms * 1000);

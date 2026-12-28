@@ -21,6 +21,8 @@
 #include <errno.h>
 #include <math.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -323,8 +325,10 @@ static void smp2p_service(void)
 {
 	uint64_t ip;
 	uint32_t sz, v;
-	if (!smp2p_out)
+	static uint64_t looked;
+	if (!smp2p_out || (looked && edge_ms() - looked < 50))	/* its state, not its data: 20 times a second is plenty */
 		return;
+	looked = edge_ms() + (edge_ms() == 0);
 	if (smem_get(HOST_ADSP, SMP2P_IN, &ip, &sz) == 0) {
 		uint32_t want = (rd32(ip + 16) & 1) ? 2 : 0;
 		if ((rd32(smp2p_out + 16) & 2) != want) {
@@ -904,6 +908,9 @@ static void raise_put(void)
 		       fus.acc[2], e ? strerror(e) : "sent");
 }
 
+/* the display is off (want_hz): only raise to wake looks at the samples; iOS gets none (backboardd 5 % CPU) */
+static int motion_quiet;
+
 static void motion_put(struct sns_sensor *t)
 {
 	static struct sweet_motion_report r;
@@ -923,6 +930,8 @@ static void motion_put(struct sns_sensor *t)
 		const uint64_t now = mach_absolute_time();
 		fus_ts = t->ts;
 		fus_gyro(&fus, t->v, dt);
+		if (motion_quiet)
+			return;
 		report_send(3, fus_report6(&fus, r.d), &r, now);	/* FF0C/5 */
 		if (r.len == 60)		/* the same report for FF0C/26: the lock screen's parallax ("6AxisAlwaysOnSPU") */
 			report_send(6, 60, &r, now);
@@ -933,7 +942,7 @@ static void motion_put(struct sns_sensor *t)
 static void sns_hid_put(struct sns_sensor *t)
 {
 	bool scalar = !strcmp(t->type, "ambient_light") || !strcmp(t->type, "proximity");
-	if (hid_off == 1 || (!scalar && t->nv < 3))
+	if (hid_off == 1 || (!scalar && (t->nv < 3 || motion_quiet)))
 		return;
 	struct sweet_motion_sample r = { 0 };
 	r.ts = mach_absolute_time();
@@ -1261,6 +1270,15 @@ static void sns_summary(void)
 }
 #endif
 
+#ifndef SLPI
+/* the microphone's SLIMbus service (mic.h) */
+#define SLIM_QMI_SERVICE	0x301
+#define SLIM_QMI_PORT		0x4032
+static uint32_t slim_node, slim_port;
+static void slim_qmi_rx(const uint8_t *d, uint32_t n);
+static void mic_read_done(uint32_t token, const uint32_t *w);
+#endif
+
 static void qrtr_rx(const uint8_t *d, uint32_t n)
 {
 	struct qrtr_hdr h;
@@ -1283,6 +1301,9 @@ static void qrtr_rx(const uint8_t *d, uint32_t n)
 #ifdef SLPI
 		else if (h.dst_port == SNS_PORT)
 			sns_rx(p, len);
+#else
+		else if (h.dst_port == SLIM_QMI_PORT)
+			slim_qmi_rx(p, len);
 #endif
 		else
 			printf("qrtr: < DATA %u:%x -> %u:%x, %u bytes\n", h.src_node, h.src_port, h.dst_node, h.dst_port, len);
@@ -1303,6 +1324,12 @@ static void qrtr_rx(const uint8_t *d, uint32_t n)
 		if (w[1] == SNS_SERVICE) {
 			sns_node = w[3];
 			sns_port = w[4];
+		}
+#endif
+#ifndef SLPI
+		if (w[1] == SLIM_QMI_SERVICE) {
+			slim_node = w[3];
+			slim_port = w[4];
 		}
 #endif
 		if (w[1] == SERVREG_NOTIFIER_SERVICE) {
@@ -1398,6 +1425,12 @@ static void apr_rx(const uint8_t *d, uint32_t n)
 		asm_write_done(h.token, w);
 		return;
 	}
+#ifndef SLPI
+	if (h.opcode == 0x00010d9a) {	/* ASM_DATA_EVENT_READ_DONE_V2: the microphone's, one per buffer */
+		mic_read_done(h.token, w);
+		return;
+	}
+#endif
 	if (h.opcode != APR_BASIC_RSP_RESULT) {
 		rsp2_opcode = h.opcode;
 		memcpy(rsp2_w, w, sizeof(rsp2_w));
@@ -2013,6 +2046,10 @@ static uint64_t rpc_iova(uint64_t pa)
 		return XL_IOVA + (pa - xl_pa_base);
 	return pa;
 }
+
+#ifndef SLPI
+#include "mic.h"
+#endif
 
 #ifdef SLPI
 /*
@@ -2993,8 +3030,9 @@ static void idle(unsigned ms)
 		 * 2026-12-24: idle_nap 0 (while the DSP still reads its registry): 1 ms turns made that 28 s, so no wait at all
 		 * until nothing has come for 20 ms, then short ones. */
 		if (idle_nap) {
-			edge_poll(1);
-			delay_ms(idle_nap);
+			/* relish82: the samples wait in the pipe meanwhile; with the display off only raise to wake reads them */
+			edge_poll(0);
+			delay_ms(pm_display_off() && idle_nap >= 18 ? 80 : idle_nap);
 		} else {
 			static uint64_t last;
 			if (edge_poll(0))
@@ -3025,7 +3063,11 @@ static int save_qrtr_state(void)
 	FILE *f = fopen(QRTR_STATE_FILE, "w");
 	if (!f)
 		return -1;
+#ifdef SLPI
 	fprintf(f, "%u %u %u\n", adsp_node, servreg_node, servreg_port);
+#else
+	fprintf(f, "%u %u %u %u %u\n", adsp_node, servreg_node, servreg_port, slim_node, slim_port);
+#endif
 	fclose(f);
 	return 0;
 }
@@ -3036,6 +3078,10 @@ static int load_qrtr_state(void)
 	if (!f)
 		return -1;
 	int ok = fscanf(f, "%u %u %u", &adsp_node, &servreg_node, &servreg_port) == 3;
+#ifndef SLPI
+	if (ok && fscanf(f, "%u %u", &slim_node, &slim_port) != 2)
+		slim_node = slim_port = 0;	/* an older adspd's: mic.h looks in the log */
+#endif
 	fclose(f);
 	return ok ? 0 : -1;
 }
@@ -3099,7 +3145,7 @@ static int bring_up(int fresh)
 /*
  * serve: boot the ADSP once and keep GLINK/APR in this process (each new process would have to restart the
  * ADSP, see shutdown_adsp); commands, one per line, through the FIFO /var/local/adspd.cmd:
- *   afe on | afe off | status | pd PATH (PDR state, e.g. msm/adsp/audio_pd) | open NAME RCID (our end of a
+ *   mic test [SECS] | mic on | mic off | mic stats (the microphone, mic.h) | afe on | afe off | status | pd PATH (PDR state, e.g. msm/adsp/audio_pd) | open NAME RCID (our end of a
  *   channel the ADSP opened) | aprch audio|apps2 (the channel for APR commands) | apr SVC OPCODE [WORDS] (raw
  *   APR command) | smmu (the ADSP's streams untranslated) | attach (FastRPC INIT_ATTACH) | audiopd (FastRPC CREATE_STATIC of the
  *   audio PD) | stop (graceful ADSP shutdown,
@@ -3182,6 +3228,10 @@ static void command(char *line)
 		printf("pcm: open %d copp %d, %u written, %u done, %u in flight, %u underruns, %u skips, ring %s wpos %llu rpos %llu\n",
 		       pcm_open, pcm_copp, pcm_written, pcm_done, pcm_inflight, pcm_underruns, pcm_skips, pcm_ring ? "on" : "off",
 		       pcm_ring ? (unsigned long long)pcm_ring->wpos : 0ull, pcm_ring ? (unsigned long long)pcm_ring->rpos : 0ull);
+#ifndef SLPI
+	} else if (!strncmp(line, "mic ", 4)) {
+		mic_command(line + 4);
+#endif
 	} else if (!strcmp(line, "afe probe")) {
 		afe_probe();
 	} else if (!strcmp(line, "afe off") && afe_running) {
@@ -3272,6 +3322,12 @@ static void run_boot_script(void)
 			line[--n] = 0;
 		if (!n)
 			continue;
+#ifndef SLPI
+		if (adopted && (!strcmp(line, "afe on") || !strncmp(line, "exec ", 5))) {
+			afe_running = 1;	/* the port and the amps never stopped */
+			continue;
+		}
+#endif
 		printf("[%6llu] boot: %s\n", (unsigned long long)edge_ms(), line);
 		if (!strncmp(line, "sleep ", 6))
 			idle(1000u * (unsigned)atoi(line + 6));
@@ -3284,6 +3340,88 @@ static void run_boot_script(void)
 	printf("boot: %s done\n", BOOT_SCRIPT);
 }
 
+/*
+ * relish83: boot_adsp votes the main supplies to the top for the DSP's start, as Linux does, but Linux takes that back once it runs.
+ * Down to nominal (what flash storage at full speed needs) when every processor is up: 90 s after the phone's start. wland does the same;
+ * whoever is last leaves it there. 28 mA with the display off.
+ */
+static void rails_nominal(void)
+{
+	static int done;
+	struct timespec up;
+	if (done || edge_ms() < 20000 || clock_gettime(CLOCK_MONOTONIC, &up) || up.tv_sec < 90)
+		return;
+	done = 1;
+	(void)vote_at_least("cx.lvl", 256);
+	(void)vote_at_least("mx.lvl", 256);
+}
+
+#ifndef SLPI
+/*
+ * relish83: with the display off and nothing written to the ring for 5 s, the stream, both amps and the speaker's clock stop (26 mA, and
+ * 94 interrupts and 150 wake-ups a second). All on again with the display, or as soon as something is written, from its first sample.
+ */
+static struct sweetpcm *rest_ring;		/* set while it rests */
+static uint64_t rest_wpos, rest_since;
+
+static void sound_back(void)
+{
+	if (!rest_ring)
+		return;
+	uint64_t t = edge_ms();
+	command((char[]){ "afe on" });
+	run_exec((char[]){ "/var/local/bin/tfa init" });
+	pcm_ring = rest_ring;
+	rest_ring = NULL;
+	rest_since = 0;
+	pcm_ring->rpos = rest_wpos;
+	pcm_ring_play(1);
+	printf("sound: back in %llu ms\n", (unsigned long long)(edge_ms() - t));
+}
+
+static void sound_rest(void)
+{
+	static uint64_t looked;
+	const uint64_t now = edge_ms();
+	if (rest_ring) {
+		if (rest_ring->wpos != rest_wpos || mic_on || !pm_display_off())
+			sound_back();
+		return;
+	}
+	if (now - looked < 500)
+		return;
+	looked = now;
+	if (!pcm_ring || !afe_running || mic_on || now < pcm_until || pcm_ring->wpos != rest_wpos || !pm_display_off() || !rest_since) {
+		rest_wpos = pcm_ring ? pcm_ring->wpos : 0;
+		rest_since = now;
+		return;
+	}
+	if (now - rest_since < 5000)
+		return;
+	struct sweetpcm *ring = pcm_ring;
+	pcm_ring_play(0);
+	for (int i = 0; i < 25 && pcm_inflight; i++)
+		idle(20);				/* the silence in flight */
+	run_exec((char[]){ "/var/local/bin/tfa off" });
+	command((char[]){ "afe off" });
+	rest_ring = ring;
+	printf("sound: resting (%u periods left)\n", pcm_inflight);
+}
+#endif
+
+/* a command in the pipe: end edge_poll's wait */
+static void *fifo_watch(void *arg)
+{
+	const int fd = *(int *)arg;
+	for (;;) {
+		struct pollfd p = { .fd = fd, .events = POLLIN };
+		if (poll(&p, 1, -1) > 0)
+			pm_poke(PM_SOFT_ADSPD + HOST_ADSP);
+		usleep(20000);			/* until it has been read */
+	}
+	return NULL;
+}
+
 static int serve(void)
 {
 	signal(SIGPIPE, SIG_IGN);
@@ -3293,6 +3431,17 @@ static int serve(void)
 	 * beside wland's bring-up is untried), then boot it fresh.
 	 */
 	const char *boot = getenv("ADSPD_BOOT");
+#ifndef SLPI
+	/* 2026-12-26: `quit` in this phone boot left the running ADSP's state for us (an update; launchd starts the new one with
+	 * ADSPD_BOOT too): take it over at once instead of throwing the state away and finding an ADSP nobody can talk to */
+	struct stat st;
+	struct timeval bt;
+	size_t btn = sizeof(bt);
+	if (boot && stat(STATE_FILE, &st) == 0 && sysctlbyname("kern.boottime", &bt, &btn, NULL, 0) == 0 && st.st_mtime > bt.tv_sec) {
+		printf("serve: taking over the running ADSP\n");
+		boot = NULL;
+	}
+#endif
 	if (boot) {
 		unlink(STATE_FILE);
 		unlink(QRTR_STATE_FILE);
@@ -3305,6 +3454,7 @@ static int serve(void)
 	dsp_unlock();
 	if (up_rc)
 		return 1;
+	unlink(STATE_FILE);		/* used, or of no use: `quit` writes a new one */
 	pm_direct_on("adspd: ADSP up");
 	unlink(CMD_FIFO);
 	if (mkfifo(CMD_FIFO, 0600)) {
@@ -3314,20 +3464,39 @@ static int serve(void)
 	int fd = open(CMD_FIFO, O_RDWR | O_NONBLOCK);	/* RDWR: never EOF when writers come and go */
 	printf("serve: commands through %s\n", CMD_FIFO);
 #ifndef SLPI
+	(void)mic_ring_open();		/* the plug-in maps it when an app listens */
 	run_boot_script();
 #endif
 	char buf[256];
 	size_t have = 0;
+	pthread_t watch;
+	if (pthread_create(&watch, NULL, fifo_watch, &fd) == 0)
+		pthread_detach(watch);
 	for (;;) {
+#ifndef SLPI
+		/* relish82: the DSP and a command end it early; the rest (an app at the microphone) has time with the display off */
+		edge_poll(rest_ring ? 120 : !pcm_open && !mic_on && pm_display_off() ? 200 : 20);
+#else
 		edge_poll(20);
+#endif
 		smp2p_service();
 		listener_service();
+		rails_nominal();
+#ifndef SLPI
+		mic_service();
+		sound_rest();
+#endif
 		ssize_t n = read(fd, buf + have, sizeof(buf) - 1 - have);
 		if (n > 0)
 			have += (size_t)n;
 		char *nl;
 		while ((nl = memchr(buf, '\n', have))) {
 			*nl = 0;
+#ifndef SLPI
+			if (mic_on && (!strcmp(buf, "quit") || !strcmp(buf, "stop")))
+				mic_stop();
+			sound_back();			/* a command, or the next adspd, finds it running */
+#endif
 			if (!strcmp(buf, "quit")) {
 				int e = edge_save(STATE_FILE) | save_qrtr_state();
 				printf("quit: edge state %s\n", e ? "NOT saved" : "saved for the next adspd");
@@ -3425,7 +3594,9 @@ static float want_hz(void)
 	uint32_t us = 0;
 	size_t n = sizeof(us);
 	const float base = getenv("SLPID_HZ") ? (float)atof(getenv("SLPID_HZ")) : 20.0f;
-	if (sysctlbyname("kern.sweet_hid_motion_want", &us, &n, NULL, 0) != 0 || us == 0)
+	/* iOS itself asks for 50 to 100 Hz with the phone locked (sleep test, 2026-12-27): with the display off nobody is asked */
+	motion_quiet = pm_display_off();
+	if (motion_quiet || sysctlbyname("kern.sweet_hid_motion_want", &us, &n, NULL, 0) != 0 || us == 0)
 		return base;
 	const float hz = us <= 20000 ? 100 : us <= 40000 ? 50 : 20;
 	return hz > base ? hz : base;
@@ -3441,6 +3612,7 @@ static void daemon_run(void)
 	uint64_t asked = 0, summary = t0, rate_at = 0;
 	float hz = want_hz();
 	unsigned on = 0, first = 0;
+	int quiet = 0;
 	for (;;) {
 		const uint64_t now = edge_ms(), up = now - t0;
 		if (on < sns_ntab && up < 240000 && (!asked || now - asked >= (up < 60000 ? 1000 : 15000))) {
@@ -3467,13 +3639,18 @@ static void daemon_run(void)
 		if (on && now - rate_at >= 200) {
 			rate_at = now;
 			const float w = want_hz();
-			if (w != hz) {
+			const int q = motion_quiet && up > 60000;
+			if (w != hz || q != quiet) {
+				static unsigned said;
+				if (w != hz || said++ < 20)
+					printf("daemon: %.0f Hz%s\n", w, q ? ", gyro 10, compass 5 (display off)" : "");
 				hz = w;
-				printf("daemon: %.0f Hz\n", hz);
+				quiet = q;
 				for (unsigned i = 0; i < sns_ntab; i++) {
 					struct sns_sensor *t = &sns_tab[i];
 					if (t->enabled && (!strcmp(t->type, "accel") || !strcmp(t->type, "gyro") || !strcmp(t->type, "mag")))
-						sns_enable(t->lo, t->hi, !strcmp(t->type, "mag") && hz > 50 ? 50 : hz);
+						sns_enable(t->lo, t->hi, !strcmp(t->type, "mag") ? (quiet ? 5 : hz > 50 ? 50 : hz) :
+						    !strcmp(t->type, "gyro") && quiet ? 10 : hz);
 				}
 			}
 		}

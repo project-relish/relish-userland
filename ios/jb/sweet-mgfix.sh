@@ -6,6 +6,8 @@
 #   WifiVendor USI                 BlueTool picks the Bluetooth chip's boot script by it (else no Bluetooth)
 #   HasBaseband, cellular-data, telephony, CellularTelephonyCapability   cellular stack, Cellular settings row
 #   DeviceSupportsHaptics, DeviceSupportsClosedLoopHaptics, ringer-switch
+#   camera-flash                  the flashlight button (AVFlashlight hasFlashlight)
+#   still-camera, ...             cameras: the home screen hides the Camera app (SBAppTags still-camera) without it
 #   (and every boot: perfstate 1, powerlogd's perfManagementState for Battery Health)
 #   ArtworkTraits/ArtworkDeviceSubType 1792, ArtworkDeviceScaleFactor 2   the @2x (828x1792) layout, no rdar bar
 # iOS has no sleep/touch/date binaries: zsh modules instead (2026-11-20).
@@ -26,8 +28,13 @@ if [ -f $mark ] && [ ! $cache -nt $mark ]; then echo "$(now) cache unchanged, no
 pause 5	# let MobileGestalt finish writing a new cache
 $mg setstr WifiVendor USI
 for k in HasBaseband cellular-data telephony CellularTelephonyCapability DeviceSupportsHaptics \
-	DeviceSupportsClosedLoopHaptics ringer-switch DeviceSupportsTapToWake; do $mg setbool $k true; done
-$mg setint ArtworkTraits/ArtworkDeviceSubType 1792
-$mg setint ArtworkTraits/ArtworkDeviceScaleFactor 2
+	DeviceSupportsClosedLoopHaptics ringer-switch DeviceSupportsTapToWake \
+	still-camera video-camera front-facing-camera rear-facing-camera auto-focus-camera camera-flash; do $mg setbool $k true; done
+# the size chosen in the Relish app (settings/relish-settingsd.c); without one 828x1792 @2x
+height=1792 scale=2
+[ -f /var/local/relish-settings.conf ] && while IFS='=' read -r k v; do [ "$k" = size ] && height=${v#*x}; done < /var/local/relish-settings.conf
+[ $height = 1792 ] || scale=3
+$mg setint ArtworkTraits/ArtworkDeviceSubType $height
+$mg setint ArtworkTraits/ArtworkDeviceScaleFactor $scale
 : > $mark	# creates it / sets its mtime to now
 echo "$(now) MobileGestalt answers applied (reboot once if this was the first boot of a fresh root)"

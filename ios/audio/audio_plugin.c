@@ -29,8 +29,8 @@
  *               the kernel's motor driver, /dev/hakios-haptic (see actuator_write())
  *   "Codec"     one input of one channel: on an iPhone, the audio codec that the built-in
  *               microphones are on, of which the virtual audio device makes the built-in microphone
- *               port; its samples come from the kernel, /dev/hakios-mic (the phone's main
- *               microphone, boot-arg mic=4), which listens only while this input runs (see codec_read())
+ *               port; its samples come from adspd's ring (sweetmic.h), or the kernel's /dev/hakios-mic;
+ *               the microphone listens only while this input runs (see codec_read())
  *
  * CoreAudio's own null device ("Null_Device", described in the framework's Info.plist, playing
  * into nowhere) stays as it is: it is the only device the virtual audio device takes while it
@@ -61,6 +61,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <mach/mach_time.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -72,6 +73,7 @@
 
 #include "hakios.audio.h"
 #include "sweetpcm.h"
+#include "sweetmic.h"
 
 /* ---- the AudioServerPlugIn interface (macOS: CoreAudio/AudioServerPlugIn.h, AudioHardwareBase.h) ---- */
 
@@ -155,6 +157,7 @@ enum {
 	kAudioObjectClassID = 'aobj', kAudioPlugInClassID = 'aplg', kAudioDeviceClassID = 'adev', kAudioStreamClassID = 'astr',
 
 	kAudioObjectPropertyBaseClass = 'bcls', kAudioObjectPropertyClass = 'clas', kAudioObjectPropertyOwner = 'stdv',
+	kAudioObjectPropertyCustomPropertyInfoList = 'cust', kAudioServerPlugInCustomPropertyDataTypeCFPropertyList = 'plst',
 	kAudioObjectPropertyName = 'lnam', kAudioObjectPropertyManufacturer = 'lmak', kAudioObjectPropertyOwnedObjects = 'ownd',
 
 	kAudioPlugInPropertyBoxList = 'box#', kAudioPlugInPropertyTranslateUIDToBox = 'uidb',
@@ -206,6 +209,16 @@ enum {
 	OBJECT_LAST = OBJECT_CODEC_SOURCE
 };
 
+/*
+ * The iPhone X has a microphone on each of its codec's input channels, and its routes for recording ask for all of them at
+ * once: the virtual audio device refuses the codec ("could not get input device") when it takes fewer than the route has.
+ * How many it takes is a custom property of the codec, a dictionary (MaxInputChannelCount).
+ */
+#define CODEC_CHANNELS          4
+#define CODEC_INFO              'MCCs'
+#define CODEC_INFO_COUNT        CFSTR("MaxInputChannelCount")
+#define MIC_LAYOUT              "/var/local/mic.layout"         /* "one": the microphone on the first channel only, not on all */
+
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
 
 struct device {
@@ -224,7 +237,7 @@ static struct device devices[] = {
 	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
-	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = 1 },
+	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
 };
 #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
 
@@ -272,6 +285,7 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
+	os_log(OS_LOG_DEFAULT, "%{public}s", line);     /* audiomxd's stderr goes nowhere */
 }
 
 /* The volume control's scale: a straight line of decibels over VOLUME_RANGE_DB. */
@@ -454,7 +468,7 @@ configuration_change(__unused AudioServerPlugInDriverRef driver, __unused AudioO
 struct value {
 	UInt32 size;
 	bool empty;
-	bool string;                    /* a CFString: whoever is given it gets a reference of their own */
+	bool string;                    /* a CFString (or another CF object): whoever is given it gets a reference of their own */
 	union {
 		UInt32 words[4];
 		Float64 number;
@@ -465,6 +479,22 @@ struct value {
 		AudioStreamRangedDescription ranged;
 	} u;
 };
+
+/* the codec's CODEC_INFO */
+static CFDictionaryRef codec_info;
+
+static void
+codec_info_make(void)
+{
+	SInt32 n = CODEC_CHANNELS;
+	CFNumberRef count = CFNumberCreate(NULL, kCFNumberSInt32Type, &n);
+	const void *key = CODEC_INFO_COUNT, *number = count;
+
+	if (count != NULL) {
+		codec_info = CFDictionaryCreate(NULL, &key, &number, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFRelease(count);
+	}
+}
 
 static struct value
 property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier)
@@ -667,6 +697,25 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			break;
 		case kAudioDevicePropertyZeroTimeStampPeriod:
 			WORD(TIMESTAMP_PERIOD);
+			break;
+		case kAudioObjectPropertyCustomPropertyInfoList:
+			/* the HAL passes on only the selectors of its own that a device lists here: selector, type, qualifier's type */
+			if (d->object == OBJECT_CODEC) {
+				LIST(CODEC_INFO);
+				LIST(kAudioServerPlugInCustomPropertyDataTypeCFPropertyList);
+				LIST(0);
+			}
+			v.empty = v.size == 0;
+			break;
+		case CODEC_INFO:
+			if (d->object == OBJECT_CODEC) {
+				static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+				pthread_once(&once, codec_info_make);
+				if (codec_info != NULL) {
+					STRING((CFStringRef)codec_info);
+				}
+			}
 			break;
 		}
 	} else {
@@ -895,40 +944,103 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 }
 
 /*
- * The microphone (the device "Codec"): /dev/hakios-mic is open while the input runs, and the kernel
- * listens only while it is open. A read gives what has come and never waits; what it does not
- * give is silence. Said when it starts and stops, with how much came.
+ * The microphone (the device "Codec"): adspd's ring (sweetmic.h). While the input runs, every read says so in the ring, and adspd
+ * runs the microphone only then; it takes a moment to start, and what has not come is silence. Without the ring,
+ * /dev/hakios-mic, which the kernel listens on only while it is open. Said when it starts and stops, with how much came.
  */
+#define MIC_AHEAD 1024                  /* frames kept in the ring: adspd writes 512 at a time, about every 11 ms */
 static int mic = -1;
+static struct sweetmic *mic_ring;
+static UInt64 mic_pos;
+static bool mic_primed;
 static UInt64 mic_frames, mic_heard, mic_short;
 static int mic_peak;
+static bool mic_one;                    /* MIC_LAYOUT */
 
 static void
 codec_open(void)
 {
-	mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
+	if (mic_ring == NULL) {
+		int fd = open(SWEETMIC_PATH, O_RDWR);
+		void *m = fd < 0 ? MAP_FAILED : mmap(NULL, SWEETMIC_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+
+		if (fd >= 0) {
+			close(fd);
+		}
+		if (m != MAP_FAILED) {
+			struct sweetmic *ring = m;
+
+			if (ring->magic == SWEETMIC_MAGIC && ring->frames == SWEETMIC_FRAMES && ring->channels == 1 && ring->rate == HAKIOS_AUDIO_RATE) {
+				mic_ring = ring;
+			} else {
+				munmap(m, SWEETMIC_SIZE);
+			}
+		}
+	}
+	if (mic_ring == NULL) {
+		mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
+	} else {
+		mic_pos = __atomic_load_n(&mic_ring->wpos, __ATOMIC_ACQUIRE);
+		mic_primed = false;
+		__atomic_store_n(&mic_ring->want, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
+	}
 	mic_frames = mic_heard = mic_short = 0;
 	mic_peak = 0;
-	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s)\n", mic < 0 ? strerror(errno) : "open");
+	{
+		char layout[4] = "";
+		int fd = open(MIC_LAYOUT, O_RDONLY);
+
+		mic_one = fd >= 0 && read(fd, layout, 3) == 3 && strcmp(layout, "one") == 0;
+		if (fd >= 0) {
+			close(fd);
+		}
+	}
+	say("hakios: audio: the microphone is listened to (%s)\n", mic_ring != NULL ? SWEETMIC_PATH : mic < 0 ? "none: silence" : "/dev/hakios-mic");
 }
 
 static void
 codec_close(void)
 {
-	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
+	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it came (peak %d of 32768), "
 	    "%llu reads short\n", mic_frames / HAKIOS_AUDIO_RATE, mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
 	    mic_heard / HAKIOS_AUDIO_RATE, mic_heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_peak, mic_short);
+	if (mic_ring != NULL) {
+		__atomic_store_n(&mic_ring->want, 0, __ATOMIC_RELEASE);
+	}
 	if (mic >= 0) {
 		close(mic);
 	}
 	mic = -1;
 }
 
+static UInt32
+mic_ring_read(int16_t *samples, UInt32 frames)
+{
+	UInt64 w;
+
+	__atomic_store_n(&mic_ring->want, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
+	w = __atomic_load_n(&mic_ring->wpos, __ATOMIC_ACQUIRE);
+	if (w < mic_pos || w - mic_pos > SWEETMIC_FRAMES / 2) {
+		mic_pos = w > frames + MIC_AHEAD ? w - frames - MIC_AHEAD : 0;          /* a new adspd, or we fell behind */
+	}
+	if (w - mic_pos < (mic_primed ? frames : frames + MIC_AHEAD)) {
+		mic_primed = false;
+		return 0;
+	}
+	mic_primed = true;
+	for (UInt32 i = 0; i < frames; i++) {
+		samples[i] = mic_ring->data[(mic_pos + i) % SWEETMIC_FRAMES];
+	}
+	mic_pos += frames;
+	return frames;
+}
+
+/* `samples` has room for `frames` frames of CODEC_CHANNELS */
 static void
 codec_read(int16_t *samples, UInt32 frames)
 {
-	ssize_t got = mic >= 0 ? read(mic, samples, (size_t)frames * 2) : -1;
-	UInt32 have = got > 0 ? (UInt32)got / 2 : 0;
+	ssize_t got = mic_ring == NULL && mic >= 0 ? read(mic, samples, (size_t)frames * 2) : -1;
+	UInt32 have = mic_ring != NULL ? mic_ring_read(samples, frames) : got > 0 ? (UInt32)got / 2 : 0;
 
 	if (have > 0 && mic_heard == 0) {
 		say("hakios: audio: the microphone's first samples, %llu.%02llu s after the input started\n",
@@ -945,6 +1057,14 @@ codec_read(int16_t *samples, UInt32 frames)
 	}
 	mic_frames += frames;
 	mic_heard += have;
+	/* one microphone for every channel, spread from the end so that nothing is overwritten before it is read */
+	for (UInt32 i = frames; i-- > 0;) {
+		int16_t v = samples[i];
+
+		for (unsigned c = CODEC_CHANNELS; c-- > 0;) {
+			samples[i * CODEC_CHANNELS + c] = c != 0 && mic_one ? 0 : v;
+		}
+	}
 }
 
 static OSStatus

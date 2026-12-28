@@ -268,6 +268,39 @@ static void ce_post(uint32_t c)
 	s->dst_wr = (slot + 1) & (s->dst_n - 1);
 }
 
+/*
+ * relish82: the copy engines' interrupts (sm8150.dtsi: CE n = SPI 414 + n, level), one for each that brings us something, as
+ * ath10k has them: HOST_IE 0x2c and HOST_IS 0x30, bit 0 "copy complete" (hw.c wcn3990_ce_regs).
+ */
+#define HOST_IE		0x2c
+#define HOST_IS		0x30
+static unsigned ce_irq[CE_COUNT], ce_irq_n;
+
+static void ce_irq_start(void)
+{
+	unsigned spi[CE_COUNT], n = 0;
+	for (uint32_t c = 0; c < CE_COUNT; c++)
+		if (ce_host_rx(c)) {
+			ce_irq[n] = c;
+			spi[n++] = 414 + c;
+		}
+	for (unsigned i = 0; i < n; i++)
+		ce_wr(ce_irq[i], HOST_IS, 1);
+	if (link_irqs(spi, n))
+		return;
+	for (unsigned i = 0; i < n; i++)
+		ce_wr(ce_irq[i], HOST_IE, ce_rd(ce_irq[i], HOST_IE) | 1);
+	ce_irq_n = n;
+	LOG("ce: %u interrupts on", n);
+}
+
+static void ce_irq_clear(void)
+{
+	for (unsigned i = 0; i < ce_irq_n; i++)
+		if (link_irq >> (2 + i) & 1)
+			ce_wr(ce_irq[i], HOST_IS, 1);
+}
+
 static int ce_start(void)
 {
 	if (ce_up)
@@ -329,6 +362,7 @@ static int ce_start(void)
 		ce_wr(c, DR_WR_IDX, ce[c].dst_wr);
 	}
 	ce_up = 1;
+	ce_irq_start();
 	LOG("ce: %u rings programmed, rx buffers posted", CE_COUNT);
 	return 0;
 }
@@ -350,7 +384,10 @@ static void ce_poll(void)
 		for (int k = 0; k < 16; k++) {
 			uint32_t slot = s->dst_sw, w = rd32(s->dst_pa + (uint64_t)slot * DESC + 8), n = w & 0xffff;
 			if (n == 0)
-				break;			/* index ahead of the descriptor: next round */
+			{
+				link_activity++;	/* index ahead of the descriptor: next round, and soon */
+				break;
+			}
 			if (n > RX_BUF_SIZE)
 				n = RX_BUF_SIZE;
 			mem_rd(s->rx_pa + (uint64_t)(slot % RX_POST) * RX_BUF_SIZE, buf, n);
@@ -1321,6 +1358,7 @@ static void htt_rx(const uint8_t *p, uint32_t len)
 #define CMD_PEER_ASSOC		0x6005
 #define CMD_MGMT_TX_SEND	0x7008
 #define CMD_STA_PS_MODE		0x9001
+#define CMD_STA_PS_PARAM	0x9002
 #define EV_VDEV_START_RESP	0x5001
 #define EV_PEER_STA_KICKOUT	0x6001
 #define EV_ROAM			0xb001	/* {vdev, reason, rssi}; reason 2 = beacon miss */
@@ -1335,6 +1373,7 @@ static void htt_rx(const uint8_t *p, uint32_t len)
 #define TAG_PEER_ASSOC		0x65
 #define TAG_VHT_RATE_SET	0x66
 #define TAG_STA_PS_MODE		0x6c
+#define TAG_STA_PS_PARAM	0x6d
 #define TAG_MGMT_TX		0x1a6
 #define PEER_FLAG_AUTH		0x1
 #define PEER_FLAG_NEED_PTK_4WAY	0x4
@@ -1553,12 +1592,55 @@ static int w_peer_param(uint32_t param, uint32_t value)
 	return wmi_send(CMD_PEER_SET_PARAM, m, sizeof(m));
 }
 
-static int w_ps_off(void)
+static int s_ps;				/* 1: the radio sleeps between the AP's beacons */
+
+static int w_ps(int on)
 {
 	uint8_t m[12], *p = put_tlv(m, TAG_STA_PS_MODE, 8);
 	p = put32(p, 0);
-	put32(p, 0);
+	put32(p, on ? 1 : 0);
+	s_ps = on;
 	return wmi_send(CMD_STA_PS_MODE, m, sizeof(m));
+}
+
+static int w_ps_param(uint32_t id, uint32_t value)
+{
+	uint8_t m[16], *p = put_tlv(m, TAG_STA_PS_PARAM, 12);
+	p = put32(p, 0);
+	p = put32(p, id);
+	put32(p, value);
+	return wmi_send(CMD_STA_PS_PARAM, m, sizeof(m));
+}
+
+/*
+ * 2026-12-27: power save while the display is off (until then the receiver was on all the time). Values as ath10k (mac.c): wake up
+ * for what the AP holds for us and for every frame of ours, back to sleep after 200 ms without any. The AP keeps our frames
+ * meanwhile, so what comes in waits for a beacon (0.1-0.3 s). /var/local/wifi-awake: never (sleep-test.sh compares with it).
+ */
+static void ps_poll(uint64_t now)
+{
+	static uint64_t looked, off_since;
+	static unsigned said;
+	if (now - looked < 300)
+		return;
+	looked = now;
+	if (!pm_display_off())
+		off_since = 0;
+	else if (!off_since)
+		off_since = now;
+	const int want = off_since && now - off_since > 3000 && access("/var/local/wifi-awake", F_OK) != 0;
+	if (want == s_ps)
+		return;
+	int e = 0;
+	if (want) {
+		e |= w_ps_param(0, 0);			/* rx wake policy: wake */
+		e |= w_ps_param(1, 1);			/* tx wake threshold: always */
+		e |= w_ps_param(2, 0);			/* ps-polls: no limit */
+		e |= w_ps_param(3, 200);		/* inactivity, ms */
+	}
+	e |= w_ps(want);
+	if (said++ < 40 || e)
+		LOG("power save %s%s", want ? "on" : "off", e ? " FAILED" : "");
 }
 
 static int w_mgmt_tx(const uint8_t *f, uint32_t len)
@@ -2010,7 +2092,7 @@ static void w_join_begin(void)
 	s_start_resp = 0;
 	LOG("join: '%.*s' %02x:%02x:%02x:**:**:** %u MHz %d dBm %s", (int)s_ssid_len, s_ssid, s_bssid[0], s_bssid[1],
 	    s_bssid[2], s_freq, bss[best].rssi, s_rsn ? "WPA2" : "open");
-	w_ps_off();
+	w_ps(0);
 	/*
 	 * guacamole: qcacld creates a peer with the vdev's own MAC for a station vdev before it is
 	 * started (wma_vdev_self_peer_create, mlme_vdev_uses_self_peer: STA); ath10k does not. wifi22/23:
@@ -2329,6 +2411,8 @@ static void sta_poll(void)
 {
 	uint64_t now = link_ms();
 	rejoin_poll(now);
+	if (s_state == S_UP && !s_join_asked)
+		ps_poll(now);
 	if (s_join_asked && !scanning && scan_started) {
 		s_join_asked = 0;
 		w_teardown();
@@ -2644,9 +2728,11 @@ void radio_poll(void)
 {
 	static uint64_t last;
 	uint64_t now = link_ms();
-	if (!ce_up || now - last < 2)
+	if (!ce_up || (now - last < 2 && (ce_irq_n == 0 || !(link_irq >> 2))))
 		return;
 	last = now;
+	if (ce_irq_n)
+		ce_irq_clear();				/* before the rings are read: what comes after rings again */
 	ce_poll();
 	now = link_ms();				/* what ce_poll started is stamped after the first now */
 	if (svc_ready_ms && !wmi_init_sent && now > svc_ready_ms + 1000) {

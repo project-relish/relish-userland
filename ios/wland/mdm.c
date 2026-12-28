@@ -25,6 +25,9 @@
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
+#include <sys/param.h>
+#include <sys/mount.h>
+#include <time.h>
 #include <unistd.h>
 #include "pmem.h"
 #include "mdm.h"
@@ -189,6 +192,70 @@ int mdm_power_on(void)
 }
 
 /*
+ * 2026-12-27: the SDX55 back into reset, and left there (Linux mdm4x_power_down: status low, then the reset line). It only ever
+ * reaches its loader here, which knows no idle; what it uses all day is measured by scripts/ios/sleep-test.sh.
+ */
+int mdm_power_off(void)
+{
+	int apid = find_apid(RESET_SID, RESET_PERIPH);
+	if (apid < 0) {
+		printf("mdm: no SPMI channel for PM8150L GPIO9: the SDX55 stays on\n");
+		return -1;
+	}
+	printf("mdm: before: mdm2ap status %d errfatal %d\n", tlmm_level(MDM2AP_STATUS), tlmm_level(MDM2AP_ERRFATAL));
+	tlmm_out(AP2MDM_STATUS, 0, 16);
+	delay_ms(100);
+	int e = spmi_wr(apid, PG_OUT_SRC, 0x00);		/* constant low: reset asserted */
+	delay_ms(500);
+	show_pmic(apid, "held in reset");
+	return e ? -1 : 0;
+}
+
+/*
+ * 2026-12-27: our end of the link to the SDX55 off, the SDX55 itself left as it is (no PERST, no reset): once it runs its SBL nothing
+ * goes over PCIe1 any more. The reverse of sweet_pcie1.c's power_domain/power_clocks/apply_phy; ldoc3 and ldoa5 stay (UFS and USB
+ * have them too). The kernel's PCIe1 driver must not be used after this (it only is by `mdm-sbl`, so by a Wi-Fi reset).
+ */
+int mdm_link_off(void)
+{
+	enum { GCC = 0x100000, PARF = 0x1c08000, PHY = 0x1c0e000 };
+	const uint32_t clocks = 0x3fu << 25;
+	uint32_t gdsc = rd32(GCC + 0x8d004), en = rd32(GCC + 0x52004);
+	if (!(gdsc & 0x80000000u) || (en & clocks) != clocks) {
+		printf("pcie1: not on (gdsc %#x, clocks %#x): left alone\n", gdsc, en);
+		return -1;
+	}
+	printf("pcie1: link status %#x before\n", rd32(PARF + 0x1b0));
+	/* on its own firmware it wants to be told (relish88): MHI M3, the link to L2/L3, PERST */
+	int ee = -1, one = 1;
+	size_t n = sizeof(ee);
+	if (sysctlbyname("kern.sweet_pcie1_mhi_ee", &ee, &n, NULL, 0) == 0 && ee == 2) {
+		if (sysctlbyname("kern.sweet_pcie1_rest", NULL, NULL, &one, sizeof(one)) == 0)
+			printf("pcie1: the modem is at rest (M3)\n");
+		else if (errno != ENOENT && errno != ENXIO) {
+			printf("pcie1: the modem did not go to rest (%s): the link stays on\n", strerror(errno));
+			return -1;
+		}
+	}
+	wr32(PARF + 0x1b0, rd32(PARF + 0x1b0) & ~(1u << 8));	/* no link training */
+	delay_ms(1);
+	wr32(PHY + 0xa44, 0);					/* PHY: stop, power down */
+	wr32(PHY + 0xa40, 0);
+	wr32(PARF + 0x40, rd32(PARF + 0x40) | 1);
+	delay_ms(1);
+	wr32(GCC + 0x6f030, rd32(GCC + 0x6f030) & ~1u);		/* refgen, PHY aux, reference clock */
+	wr32(GCC + 0x6f004, rd32(GCC + 0x6f004) & ~1u);
+	wr32(GCC + 0x8c02c, rd32(GCC + 0x8c02c) & ~1u);
+	wr32(GCC + 0x52004, rd32(GCC + 0x52004) & ~clocks);
+	delay_ms(1);
+	wr32(GCC + 0x8d004, rd32(GCC + 0x8d004) | 1);		/* the power domain */
+	delay_ms(5);
+	gdsc = rd32(GCC + 0x8d004);
+	printf("pcie1: off: gdsc %#x, clocks %#x\n", gdsc, rd32(GCC + 0x52004));
+	return gdsc & 0x80000000u ? -1 : 0;
+}
+
+/*
  * Stage 2a (2026-11-28): the SDX55 PBL -> SBL. The kernel (sweet_pcie1.c) has the link up, BAR0 assigned and
  * /dev/sweetmhi for a BHI transfer (DMA only with sweetpcie1dma=1). The SDX55 DMA-reads the image through apps-SMMU
  * streams 0x1e00..0x1e0f (RC1's iommu-map), which fault while unmatched (sCR0.USFCFG): give them a translation-off
@@ -207,7 +274,7 @@ int mdm_power_on(void)
 #define SAHARA_DONE 5u
 #define SAHARA_DONE_RESP 6u
 #define SAHARA_READ_DATA64 0x12u
-#define SAHARA_MAX_PACKET 65536u
+#define SAHARA_MAX_PACKET 0x8000u		/* relish86: an MHI descriptor holds less than 64 KB */
 #define SAHARA_IOCTL_STATUS _IOR('M', 1, uint32_t)
 
 struct sahara_image {
@@ -238,6 +305,8 @@ static struct sahara_image sahara_images[] = {
 	{ .id = 40, .name = "apdp.mbn", .path = SDX55_FW_DIR "/apdp.mbn" },
 	{ .id = 41, .name = "devcfg.mbn", .path = SDX55_FW_DIR "/devcfg.mbn" },
 	{ .id = 42, .name = "sec.elf", .path = SDX55_FW_DIR "/sec.elf" },
+	/* OnePlus's own (its SBL calls it "OEM NVBK", after EFS2): the partition mdm1oemnvbktmp */
+	{ .id = 99, .name = "oemnvbk.img", .path = SDX55_FW_DIR "/oemnvbk.img" },
 };
 
 static int sahara_stat_path(const char *path, uint64_t *size)
@@ -265,7 +334,8 @@ static int sahara_prepare_images(void)
 			continue;
 		}
 		printf("mdm: Sahara image %u (%s) missing at %s\n", im->id, im->name, im->path);
-		return -1;
+		if (im->id != 99)		/* not in roots built before 2026-12-27 */
+			return -1;
 	}
 	return 0;
 }
@@ -326,6 +396,30 @@ static int sahara_reply(int fd, const void *packet, size_t len)
 	return n == (ssize_t)len ? 0 : -1;
 }
 
+/* One answer to READ_DATA, in packets straight from the file: it asks for all of qdsp6sw.mbn's 84 MB at once. */
+static int sahara_send(int fd, struct sahara_image *im, uint64_t off, uint64_t len)
+{
+	static uint8_t buf[SAHARA_MAX_PACKET];
+	if (!len || off > im->size || len > im->size - off) {
+		errno = ERANGE;
+		return -1;
+	}
+	if (len > (16u << 20)) {
+		printf("mdm: Sahara: sending %llu MB\n", (unsigned long long)(len >> 20));
+		fflush(stdout);
+	}
+	for (uint64_t at = 0; at < len; at += sizeof(buf)) {
+		size_t n = len - at < sizeof(buf) ? (size_t)(len - at) : sizeof(buf);
+		if (sahara_image_read(im, off + at, buf, n) || sahara_reply(fd, buf, n)) {
+			int e = errno;
+			printf("mdm: Sahara: image %u (%s) stopped at byte %llu\n", im->id, im->name, (unsigned long long)(off + at));
+			errno = e;
+			return -1;
+		}
+	}
+	return 0;
+}
+
 /* Little-endian Sahara packet accessors: the SDX55 protocol uses LE 32/64-bit fields. */
 static uint32_t sahara_u32(const uint8_t *p)
 {
@@ -340,9 +434,122 @@ static void sahara_put32(uint8_t *p, uint32_t v)
 	p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
+/*
+ * Its loader's "memory debug" after a crash (Sahara mode 2): a table of its memory's parts, then whatever we ask of them. Into DUMP_DIR
+ * (it holds what the modem knew, so only on this phone), and what looks like a source file with a line number is printed.
+ */
+#define DUMP_DIR "/private/var/local/modem-dump"
+static bool sahara_dump_only;
+
+static int sahara_get(int fd, bool wide, uint64_t addr, uint8_t *dst, size_t len)
+{
+	uint8_t q[24] = { 0 };
+	const unsigned size = wide ? 24 : 16;
+	sahara_put32(q, wide ? 0x11 : 0xa);		/* MEMORY_READ */
+	sahara_put32(q + 4, size);
+	sahara_put32(q + 8, (uint32_t)addr);
+	if (wide) {
+		sahara_put32(q + 12, (uint32_t)(addr >> 32));
+		sahara_put32(q + 16, (uint32_t)len);
+	} else
+		sahara_put32(q + 12, (uint32_t)len);
+	if (sahara_reply(fd, q, size))
+		return -1;
+	static uint8_t in[SAHARA_MAX_PACKET];
+	for (size_t done = 0; done < len; ) {
+		ssize_t n;
+		do { n = read(fd, in, sizeof(in)); } while (n < 0 && errno == EINTR);
+		if (n <= 0 || (size_t)n > len - done)
+			return -1;
+		memcpy(dst + done, in, (size_t)n);
+		done += (size_t)n;
+	}
+	return 0;
+}
+
+/* "something.c:123" */
+static void dump_words(const char *name, const uint8_t *b, size_t n)
+{
+	static unsigned said;
+	for (size_t i = 2; i + 4 < n && said < 60; i++) {
+		if (b[i] != '.' || b[i + 1] != 'c' || b[i + 2] != ':' || b[i + 3] < '0' || b[i + 3] > '9')
+			continue;
+		size_t from = i, to = i;
+		while (from > 0 && i - from < 100 && b[from - 1] >= ' ' && b[from - 1] < 127)
+			from--;
+		while (to < n && to - i < 200 && b[to] >= ' ' && b[to] < 127)
+			to++;
+		printf("mdm: %s: %.*s\n", name, (int)(to - from), (const char *)b + from);
+		said++;
+		i = to;
+	}
+}
+
+static int mdm_memory_dump(int fd)
+{
+	uint8_t pkt[SAHARA_MAX_PACKET], *b = NULL;
+	ssize_t n;
+	do { n = read(fd, pkt, sizeof(pkt)); } while (n < 0 && errno == EINTR);
+	const uint32_t cmd = n >= 16 ? sahara_u32(pkt) : 0;
+	const bool wide = cmd == 0x10 && n >= 24;		/* MEMORY_DEBUG64; 9: MEMORY_DEBUG */
+	if (!wide && cmd != 9) {
+		printf("mdm: no memory table (command %u, %zd bytes)\n", cmd, n);
+		return -1;
+	}
+	const uint64_t table = wide ? sahara_u64(pkt + 8) : sahara_u32(pkt + 8);
+	const uint64_t tlen = wide ? sahara_u64(pkt + 16) : sahara_u32(pkt + 12);
+	const size_t entry = wide ? 64 : 52, piece = 256u << 10;
+	static uint8_t t[64 * 128];
+	if (!tlen || tlen > sizeof(t) || tlen % entry || sahara_get(fd, wide, table, t, (size_t)tlen) || !(b = malloc(piece))) {
+		printf("mdm: its memory table (%llu bytes) did not come\n", (unsigned long long)tlen);
+		return -1;
+	}
+	(void)mkdir(DUMP_DIR, 0700);
+	struct statfs fs;
+	uint64_t room = statfs(DUMP_DIR, &fs) == 0 ? (uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize : 0;
+	int bad = 0;
+	for (size_t o = 0; o + entry <= tlen; o += entry) {
+		const uint8_t *e = t + o;
+		const uint64_t base = wide ? sahara_u64(e + 8) : sahara_u32(e + 4), len = wide ? sahara_u64(e + 16) : sahara_u32(e + 8);
+		char name[21] = "", path[96];
+		memcpy(name, e + (wide ? 44 : 32), 20);
+		for (char *c = name; *c; c++)
+			if (!((*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || *c == '_' || *c == '.'))
+				*c = '_';
+		printf("mdm: memory %-20s at %#llx, %llu bytes", name, (unsigned long long)base, (unsigned long long)len);
+		if (!name[0] || name[0] == '.' || !len || len > (1ull << 30) || len + (2ull << 30) > room) {
+			printf(": left out\n");
+			continue;
+		}
+		snprintf(path, sizeof(path), "%s/%s", DUMP_DIR, name);
+		int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		uint64_t at = 0;
+		printf("\n");
+		fflush(stdout);
+		while (f >= 0 && at < len) {
+			size_t want = len - at < piece ? (size_t)(len - at) : piece;
+			if (sahara_get(fd, wide, base + at, b, want) || write(f, b, want) != (ssize_t)want)
+				break;
+			dump_words(name, b, want);
+			at += want;
+		}
+		if (f >= 0)
+			close(f);
+		room -= at < room ? at : room;
+		if (at < len) {
+			printf("mdm: %s stopped at %llu (%s)\n", name, (unsigned long long)at, strerror(errno));
+			if (++bad > 2)
+				break;
+		}
+	}
+	free(b);
+	printf("mdm: its memory is in %s\n", DUMP_DIR);
+	return 0;
+}
+
 static int mdm_sahara_transfer(int *status_fd)
 {
-	uint8_t pkt[SAHARA_MAX_PACKET];
+	static uint8_t pkt[SAHARA_MAX_PACKET];
 	int fd;
 	if (status_fd) *status_fd = -1;
 	if (sahara_prepare_images())
@@ -353,11 +560,31 @@ static int mdm_sahara_transfer(int *status_fd)
 		return -1;
 	}
 	printf("mdm: Sahara server started on %s (images read-only)\n", SAHARA_DEVICE);
-	for (unsigned command_count = 0; command_count < 100000; ++command_count) {
+	/*
+	 * 2026-12-27 (relish86, its first answers): for each image the SDX55 says HELLO, asks for pieces (READ_DATA) and ends with
+	 * END_OF_IMAGE; we answer that with DONE, and its DONE_RESP says whether more images follow (0) or that was all (1).
+	 * No RESET from us: the SDX55 starts over altogether then and is off the bus until the phone's next start.
+	 * SAHARA_RESUME=IMAGE:OFFSET:LENGTH answers a request that an earlier run could not, and goes on from there.
+	 */
+	int images = 0;
+	unsigned resume[3] = { 0 };
+	if (getenv("SAHARA_RESUME") && sscanf(getenv("SAHARA_RESUME"), "%u:%u:%u", &resume[0], &resume[1], &resume[2]) == 3) {
+		struct sahara_image *im = sahara_image_by_id(resume[0]);
+		if (!im || sahara_send(fd, im, resume[1], resume[2])) {
+			printf("mdm: Sahara: could not answer image %u offset %u length %u\n", resume[0], resume[1], resume[2]);
+			close(fd);
+			return -1;
+		}
+		im->requested = true;
+		printf("mdm: Sahara: going on with image %u (%s) from offset %u\n", im->id, im->name, resume[1]);
+	}
+	uint64_t bytes = 0;
+	for (unsigned command_count = 0; command_count < 1000000; ++command_count) {
 		ssize_t n;
 		do { n = read(fd, pkt, sizeof(pkt)); } while (n < 0 && errno == EINTR);
 		if (n < 8) {
-			printf("mdm: Sahara channel read failed (%zd, %s)\n", n, n < 0 ? strerror(errno) : "short packet");
+			printf("mdm: Sahara channel read failed (%zd, %s) after %d images, %llu bytes\n", n,
+			       n < 0 ? strerror(errno) : "short packet", images, (unsigned long long)bytes);
 			close(fd);
 			return -1;
 		}
@@ -370,10 +597,24 @@ static int mdm_sahara_transfer(int *status_fd)
 		if (cmd == SAHARA_HELLO && plen == 0x30) {
 			uint8_t resp[0x30] = {0};
 			sahara_put32(resp, SAHARA_HELLO_RESP); sahara_put32(resp + 4, sizeof(resp));
+			uint32_t mode = sahara_u32(pkt + 20);
 			sahara_put32(resp + 8, 2); sahara_put32(resp + 12, 1);
-			sahara_put32(resp + 16, 0x400); sahara_put32(resp + 20, 0); /* max packet, image-tx-pending */
-			printf("mdm: Sahara HELLO version=%u mode=%u -> image-tx-pending\n", sahara_u32(pkt + 8), sahara_u32(pkt + 20));
+			/* status 0 (it was 0x400 here, which it took for an error and sent back), then the mode it asked for */
+			sahara_put32(resp + 16, 0); sahara_put32(resp + 20, mode);
+			if (!images || mode)
+				printf("mdm: Sahara HELLO version=%u mode=%u%s\n", sahara_u32(pkt + 8), mode,
+				       mode == 2 ? " (it crashed and offers its memory)" : "");
+			if (sahara_dump_only && mode != 2) {
+				printf("mdm: its loader does not hand out its memory (mode %u)\n", mode);
+				close(fd);
+				return -1;
+			}
 			if (sahara_reply(fd, resp, sizeof(resp))) goto transfer_error;
+			if (mode == 2) {
+				(void)mdm_memory_dump(fd);
+				close(fd);
+				return -1;
+			}
 		} else if ((cmd == SAHARA_READ_DATA && plen == 0x14) || (cmd == SAHARA_READ_DATA64 && plen == 0x20)) {
 			uint64_t id, off, len;
 			if (cmd == SAHARA_READ_DATA) {
@@ -382,7 +623,7 @@ static int mdm_sahara_transfer(int *status_fd)
 				id = sahara_u64(pkt + 8); off = sahara_u64(pkt + 16); len = sahara_u64(pkt + 24);
 			}
 			struct sahara_image *im = sahara_image_by_id(id);
-			if (!im || !len || len > SAHARA_MAX_PACKET) {
+			if (!im || !len || off > im->size || len > im->size - off) {
 				printf("mdm: Sahara READ_DATA%u invalid/unknown image=%llu offset=%llu length=%llu\n",
 				    cmd == SAHARA_READ_DATA64 ? 64u : 32u, id, off, len);
 				close(fd);
@@ -391,25 +632,26 @@ static int mdm_sahara_transfer(int *status_fd)
 			if (!im->requested) {
 				im->requested = true;
 				printf("mdm: Sahara first request image=%u (%s) size=%llu\n", im->id, im->name, im->size);
+				fflush(stdout);
 			}
-			uint8_t *data = malloc((size_t)len);
-			if (!data || sahara_image_read(im, off, data, (size_t)len)) {
-				printf("mdm: Sahara image=%u read range offset=%llu length=%llu failed\n", im->id, off, len);
-				free(data); close(fd); return -1;
-			}
-			int e = sahara_reply(fd, data, (size_t)len);
-			free(data);
-			if (e) goto transfer_error;
+			if (sahara_send(fd, im, off, len)) goto transfer_error;
+			bytes += len;
 		} else if (cmd == SAHARA_END_IMAGE && plen == 0x10) {
 			uint32_t id = sahara_u32(pkt + 8), result = sahara_u32(pkt + 12);
 			struct sahara_image *im = sahara_image_by_id(id);
 			printf("mdm: Sahara END_OF_IMAGE image=%u (%s) status=%u\n", id, im ? im->name : "unknown", result);
-			if (!im || result != 0) { close(fd); return -1; }
-		} else if (cmd == SAHARA_DONE && plen == 8) {
-			uint8_t resp[12] = {0};
-			sahara_put32(resp, SAHARA_DONE_RESP); sahara_put32(resp + 4, sizeof(resp)); sahara_put32(resp + 8, 0);
-			if (sahara_reply(fd, resp, sizeof(resp))) goto transfer_error;
-			printf("mdm: Sahara DONE -> DONE_RESP success\n");
+			fflush(stdout);
+			if (result != 0) {
+				close(fd);
+				return -1;
+			}
+			static const uint8_t done[8] = { SAHARA_DONE, 0, 0, 0, 8, 0, 0, 0 };
+			if (sahara_reply(fd, done, sizeof(done))) goto transfer_error;
+			images++;
+		} else if (cmd == SAHARA_DONE_RESP && plen == 0xc) {
+			if (sahara_u32(pkt + 8) == 0)
+				continue;		/* more images: HELLO comes again */
+			printf("mdm: Sahara: all of it is over: %d images, %llu bytes\n", images, (unsigned long long)bytes);
 			if (status_fd) *status_fd = fd;
 			else close(fd);
 			return 0;
@@ -428,35 +670,105 @@ transfer_error:
 	return -1;
 }
 
-static void mdm_wait_sdx55_mission(int fd)
+/*
+ * relish89: its first seconds, looked at every 5 ms (each look also lets the kernel take its MHI events). 0: it still runs; 1: it crashed;
+ * -1: it never started.
+ */
+static int mdm_watch_start(int fd, unsigned ms)
 {
-	int ee = -1, state = -1;
-	for (unsigned t = 0; t <= 30000; t += 1000) {
+	int ee = -1, state = -1, st = -1, ef = -1, ran = 0, down = 0;
+	struct timespec a, b;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (unsigned t = 0; t < ms; ) {
+		int e = -1, m = -1, s = tlmm_level(MDM2AP_STATUS), f = tlmm_level(MDM2AP_ERRFATAL);
 		uint32_t packed = 0;
 		if (fd >= 0 && ioctl(fd, SAHARA_IOCTL_STATUS, &packed) == 0) {
-			state = (int)(packed & 0xffu);
-			ee = (int)((packed >> 8) & 0xffu);
-		} else if (fd < 0) {
-			size_t n = sizeof(ee);
-			(void)sysctlbyname("kern.sweet_pcie1_mhi_ee", &ee, &n, NULL, 0);
-			n = sizeof(state);
-			(void)sysctlbyname("kern.sweet_pcie1_mhi_state", &state, &n, NULL, 0);
-		} else {
-			if (t == 0) printf("mdm: MHI status ioctl failed: %s\n", strerror(errno));
-			ee = state = -1;
+			m = (int)(packed & 0xffu);
+			e = (int)((packed >> 8) & 0xffu);
 		}
-		int status = tlmm_level(MDM2AP_STATUS);
-		printf("mdm: SDX55 post-Sahara +%u ms EE=%d MHI-state=%d mdm2ap-status=%d\n", t, ee, state, status);
-		if (ee == 2 && status == 1) {
-			printf("mdm: SDX55 mission mode and mdm2ap-status high\n");
-			return;
+		if (e != ee || m != state || s != st || f != ef) {
+			printf("mdm: +%u ms: runs %d (1 loader, 2 its firmware, 3 crash mode), MHI state %d, status %d, errfatal %d\n", t, e,
+			       m, s, f);
+			fflush(stdout);
 		}
-		if (t < 30000) delay_ms(1000);
+		ee = e, state = m, st = s, ef = f;
+		ran |= e == 2 && s == 1;
+		if (ran && (f || !s) && !down)
+			down = (int)t + 1;
+		if (down && t > (unsigned)down + 3000)
+			return 1;
+		delay_ms(5);
+		clock_gettime(CLOCK_MONOTONIC, &b);
+		t = (unsigned)((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
 	}
-	printf("mdm: SDX55 did not reach mission EE=2 and mdm2ap-status=1 within 30 s\n");
+	return down ? 1 : ran ? 0 : -1;
 }
 
-int mdm_load_sbl(void)
+static int mdm_send_sbl(void);
+
+/* why it crashed: in its own words, what our SMMU refused it, and its memory, if its loader hands that out */
+static void mdm_crash(void)
+{
+	char why[512] = "";
+	size_t n = sizeof(why) - 1;
+	int one = 1, ee = -1;
+	if (sysctlbyname("kern.sweet_pcie1_sfr", why, &n, NULL, 0))
+		why[0] = 0;
+	printf("mdm: THE MODEM CRASHED: \"%s\"\n", why[0] ? why : "(it wrote no reason)");
+	smmu_fault_dump("after its crash", PCIE1_SID, 16);
+	if (sysctlbyname("kern.sweet_pcie1_keep", NULL, NULL, &one, sizeof(one))) {
+		printf("mdm: its link does not come back (%s): no memory\n", strerror(errno));
+		return;
+	}
+	n = sizeof(ee);
+	(void)sysctlbyname("kern.sweet_pcie1_mhi_ee", &ee, &n, NULL, 0);
+	printf("mdm: it is back, running %d (0 its ROM, 1 its loader, 3 crash mode)\n", ee);
+	if (ee == 0 && mdm_send_sbl())
+		return;
+	if (ee == 0 || ee == 1) {
+		sahara_dump_only = true;
+		(void)mdm_sahara_transfer(NULL);
+		sahara_dump_only = false;
+	}
+}
+
+int mdm_firmware(int quick)
+{
+	int fd = -1;
+	if (mdm_sahara_transfer(&fd)) {
+		printf("mdm: the firmware did not go over\n");
+		return -1;
+	}
+	int e = mdm_watch_start(fd, quick ? 3000 : 20000);
+	if (fd >= 0)
+		close(fd);
+	if (e == 0)
+		printf("mdm: THE MODEM RUNS, %d s after its start\n", quick ? 3 : 20);
+	else if (e < 0)
+		printf("mdm: it did not start its firmware\n");
+	else if (!quick)
+		mdm_crash();
+	else
+		printf("mdm: it crashed (modem-test.sh finds out more)\n");
+	return e ? -1 : 0;
+}
+
+/*
+ * 2026-12-27: at every start, once Wi-Fi is up (wland.c rest_after_start; a process of its own, so that Wi-Fi goes on meanwhile): its own
+ * firmware, which can sleep (its loader cannot), then its link to rest and our end off, until something wants it. If that fails: the
+ * link off, as before. /var/local/modem.off: only the link off.
+ */
+int mdm_rest(void)
+{
+	int e = access("/var/local/modem.off", F_OK) == 0 ? -1 : mdm_firmware(1);
+	int off = mdm_link_off();
+	delay_ms(2000);
+	printf("mdm: after the start: %s, link %s, status %d errfatal %d\n", e ? "left in its loader" : "on its own firmware",
+	       off ? "still ON" : "off", tlmm_level(MDM2AP_STATUS), tlmm_level(MDM2AP_ERRFATAL));
+	return e || off ? -1 : 0;
+}
+
+static int mdm_send_sbl(void)
 {
 	struct stat st;
 	if (stat("/dev/sweetmhi", &st)) {
@@ -532,6 +844,13 @@ int mdm_load_sbl(void)
 	}
 	printf("mdm: sent the %zu-byte SBL through BHI; mdm2ap status %d errfatal %d\n", done, tlmm_level(MDM2AP_STATUS),
 	       tlmm_level(MDM2AP_ERRFATAL));
+	return 0;
+}
+
+int mdm_load_sbl(void)
+{
+	if (mdm_send_sbl())
+		return -1;
 	/*
 	 * 2026-11-29: Wi-Fi only needs the SDX55 in SBL (EE=1), which BHI just gave. The Sahara stage cannot work yet
 	 * (the PCIe link drops right after SBL, so /dev/sweetmhi_sahara only times out) and cost Wi-Fi ~8 s per boot:
@@ -553,7 +872,7 @@ int mdm_load_sbl(void)
 		printf("mdm: Sahara stage failed; continuing WLAN bring-up without SDX55 mission mode\n");
 		return -1;
 	}
-	mdm_wait_sdx55_mission(sahara_fd);
+	(void)mdm_watch_start(sahara_fd, 20000);
 	if (sahara_fd >= 0) close(sahara_fd);
 	return 0;
 }

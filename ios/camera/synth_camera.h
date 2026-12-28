@@ -23,8 +23,12 @@ void synth_cam_close(int handle);
  */
 int cam_open(void);
 ssize_t cam_read(int handle, void *buffer, size_t bytes);
+ssize_t cam_read_both(int handle, void *buffer, size_t bytes, void *more, size_t more_bytes);
 ssize_t cam_write(int handle, const void *buffer, size_t bytes);
 void cam_close(int handle);
 extern int cam_open_errno;       /* why the last cam_open() gave the made-up camera (0: the kernel's) */
+
+bool    cam_sensor(int handle, unsigned sensor);        /* camera_source.c: the kernel's sensors only */
+bool    cam_has(unsigned sensor);
 
 #endif

@@ -286,7 +286,10 @@ int main(int argc, char **argv)
 				 * (user: red black at 10%), so the colour stage only does Night Shift now.
 				 */
 				int panel = 1 + (int)lround(1022.0 * (double)level * (double)level);
-				if (panel != last_panel && panel_brightness((unsigned)panel)) {
+				int asleep = 0;                 /* relish83: the kernel has the panel asleep, and DSI to itself */
+				size_t asleep_n = sizeof(asleep);
+				(void)sysctlbyname("kern.sweet_panel_asleep", &asleep, &asleep_n, NULL, 0);
+				if (!asleep && panel != last_panel && panel_brightness((unsigned)panel)) {
 					if (verbose)
 						fprintf(stderr, "sweet-displayd: brightness %.3f -> panel %d\n", level, panel);
 					last_panel = panel;
@@ -307,7 +310,7 @@ int main(int argc, char **argv)
 					}
 				}
 			}
-			usleep(100000);
+			usleep(was_blanked ? 300000 : 100000);
 		}
 	}
 }

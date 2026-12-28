@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "hakios.camera.h"
+#include "camera_gpu_shared.h"
 
 struct isp_stats {
 	double          mean[3];        /* R, G, B above black, in 10-bit steps */
@@ -72,6 +73,7 @@ struct isp {
 	float           wb[3];          /* the white balance's gains, green 1 */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
+	float           zoom_asked;     /* what iOS asked for, which another lens may have done a part of (camera_device.c) */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
 	struct isp_lsc  lsc;
@@ -84,11 +86,12 @@ struct isp {
 
 void isp_init(struct isp *isp);
 /*
- * How sharp the picture is in a part of the frame (fractions of it, x0 < x1, y0 < y1): the squares of
- * green's steps between neighbouring blocks of 4x4 cells, over green's level squared -- higher is sharper,
- * the same scene at any exposure the same; and green's mean level there (level, may be NULL).
+ * How sharp the picture is in a window of the frame (fractions of it: x0, y0, x1, y1), at three finenesses: the squares of green's
+ * steps between neighbouring blocks of block x block cells (sharp[0]), of twice (1) and four times (2) that, over green's level
+ * squared -- higher is sharper, the same scene at any exposure the same; and green's mean level there (level, may be NULL).
  */
-float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level);
+void isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, const float window[4], unsigned block, float sharp[3],
+    float *level);
 /* the levels, from every 4th cell of every 4th pair of lines (with the processor's lens shading and white balance, if isp) */
 void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
 /* the exposure for the frames to come: true, and the command filled in, when it should change */
@@ -139,6 +142,11 @@ void isp_set_ccm(struct isp *isp, const float m[9]);
 bool isp_load_tuning(struct isp *isp, const char *path);
 /* the colour matrix and lens shading for a scene of this lux index and colour temperature, from the tuning */
 void isp_tune(struct isp *isp, float lux_index, float cct);
+/*
+ * The moving picture for the GPU (camera_gpu.metal): the numbers it goes by for a picture of this size; the places of the picture's
+ * planes are the caller's. false: lens shading or a colour matrix, which it has not.
+ */
+bool isp_gpu_setup(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height, struct picture_params *p);
 /* the colour temperature the white balance is at, by the tuning's reference lights (0: there are none) */
 float isp_cct(const struct isp *isp);
 

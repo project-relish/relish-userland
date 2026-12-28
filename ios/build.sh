@@ -101,6 +101,8 @@ build tfa adsp/tfa.c wland/pmem.c -Iwland -Wno-unused-parameter
 sh audio/build.sh
 # Alert Slider pins over /dev/pmem (upstream fc1dcb1; kernel side xnu 0264)
 build slider jb/slider.c
+# the flashlight (ProjectRelish scripts/ios/flashlight-install.sh)
+build torchd jb/torchd.c wland/pmem.c -Iwland -fblocks
 # Files app / Safari downloads (upstream f0c75ce): fileproviderd with libsweet-fpfs (HFS taken as FPFS-eligible).
 # Phone: /var/local/bin/fpwrap, /var/local/lib/libsweet-fpfs.dylib, job com.apple.FileProvider -> fpwrap
 build fpwrap jb/fpwrap.c

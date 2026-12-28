@@ -90,8 +90,12 @@ void glink_rx_peek(void *buf, size_t off, size_t len)
 	if (t >= rx_len)
 		t -= rx_len;
 	uint8_t *b = buf;
+	uint32_t w = 0, at = ~0u;		/* a word at a time, not once for each of its bytes */
 	for (size_t i = 0; i < len; i++) {
-		uint32_t w = rd32(rx_fifo + (t & ~3u));
+		if ((t & ~3u) != at) {
+			at = t & ~3u;
+			w = rd32(rx_fifo + at);
+		}
 		b[i] = (uint8_t)(w >> (8 * (t & 3)));
 		if (++t >= rx_len)
 			t = 0;

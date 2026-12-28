@@ -56,6 +56,8 @@ enum {
 	HAKIOS_CAMERA_LENS_FIRMWARE = 5, /* Note SWEET: the lens controller's program follows (bytes of it: the file
 	                                 * tools/lc898124-fw.py makes); the kernel downloads it and starts the lens, and
 	                                 * from then on the frames' focus is a position */
+	HAKIOS_CAMERA_OIS = 6,         /* the stabilizer: a 1 on, 0 off (the lens held in the middle); b 1: what its gyro and its
+	                                 * position sensors read goes to the kernel's log */
 };
 
 struct hakios_camera_command {

@@ -11,12 +11,18 @@
  * library's MTLFunction for -returnType and -arguments, which our Metal (NativeAdrenoMetal) does not answer. The
  * portrait filter's prewarm (the first replacement here) is what HakiOS stubbed for the same reason.
  */
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <objc/NSObjCRuntime.h>
 #include <mach-o/dyld.h>
 extern const void *_dyld_get_shared_cache_range(size_t *length);     /* (dyld_priv.h) */
 #include <pthread.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,8 +30,11 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);     /* (dyld_pr
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <libkern/OSCacheControl.h>
+#include "camera_gpu.h"
 
 extern void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 #define say hakios_camera_say
@@ -105,6 +114,72 @@ audio_generate_samples(id self, SEL selector)
 	}
 }
 
+/*
+ * 2026-12-24 (relish, 7T Pro 5G: photos arrive, the preview is black and its queue never gets a buffer): which nodes of the graph
+ * pass frames on and which drop them or fail. A line for each output's first frame, first two drops and first two errors.
+ */
+static void
+trace_output(id output, int kind, id what)
+{
+	static struct { id output; unsigned n[3]; } seen[96];
+	static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
+	static const char *const word[3] = { "passes frames on", "DROPPED a frame", "FAILED" };
+	unsigned n = 0, i;
+
+	pthread_mutex_lock(&trace_lock);
+	for (i = 0; i < 96 && seen[i].output != nil && seen[i].output != output; i++) {
+	}
+	if (i < 96) {
+		seen[i].output = output;
+		n = ++seen[i].n[kind];
+	}
+	pthread_mutex_unlock(&trace_lock);
+	if (n == 0 || n > (kind == 0 ? 1u : 2u)) {
+		return;
+	}
+	char name[160] = "?", detail[500] = "";
+	SEL node_sel = sel_registerName("node"), responds = sel_registerName("respondsToSelector:"), desc = sel_registerName("description");
+	id node = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(output, responds, node_sel) ?
+	    ((id (*)(id, SEL))objc_msgSend)(output, node_sel) : nil;
+	id text = ((id (*)(id, SEL))objc_msgSend)(node != nil ? node : output, desc);
+	if (text != nil) {
+		CFStringGetCString((CFStringRef)text, name, sizeof(name), kCFStringEncodingUTF8);
+	}
+	text = what != nil ? ((id (*)(id, SEL))objc_msgSend)(what, desc) : nil;
+	if (text != nil) {
+		CFStringGetCString((CFStringRef)text, detail, sizeof(detail), kCFStringEncodingUTF8);
+	}
+	for (char *c = name; *c; c++) {
+		*c = *c == '\n' ? ' ' : *c;
+	}
+	for (char *c = detail; *c; c++) {
+		*c = *c == '\n' ? ' ' : *c;
+	}
+	say("graph: %s [%s] %s %s", object_getClassName(node != nil ? node : output), name, word[kind], detail);
+}
+
+static IMP original_emit_dropped, original_emit_error;
+static void
+emit_dropped(id self, SEL selector, id dropped)
+{
+	trace_output(self, 1, dropped);
+	((void (*)(id, SEL, id))original_emit_dropped)(self, selector, dropped);
+}
+
+static void
+emit_error(id self, SEL selector, id error)
+{
+	trace_output(self, 2, error);
+	/* the photonic engine gives up before the photograph's frames come; photonic_render passes the picture on without it */
+	SEL node_sel = sel_registerName("node");
+	id node = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), node_sel) ?
+	    ((id (*)(id, SEL))objc_msgSend)(self, node_sel) : nil;
+	if (node != nil && strcmp(object_getClassName(node), "BWPhotonicEngineNode") == 0) {
+		return;
+	}
+	((void (*)(id, SEL, id))original_emit_error)(self, selector, error);
+}
+
 /* a node's output given no sample buffer (the silent audio source's) is not passed on */
 static IMP original_emit_sample_buffer;
 static void
@@ -119,6 +194,7 @@ emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 		}
 		return;
 	}
+	trace_output(self, 0, nil);
 	((void (*)(id, SEL, void *))original_emit_sample_buffer)(self, selector, sample_buffer);
 }
 
@@ -131,6 +207,27 @@ gnr_render(id self, SEL selector, void *sample_buffer, id input)
 	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
 	if (output != nil) {
 		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+	}
+}
+
+/*
+ * 2026-12-24 (relish): the photonic engine (NRF, Deep Fusion, SoftISP) needs GPU programs our Metal refuses, and then every photograph
+ * failed with -16808. camera_device.c's still is a finished picture: of the photograph's frames the one it marks is passed on.
+ */
+static void
+photonic_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
+{
+	CVImageBufferRef pb = sbuf != NULL ? CMSampleBufferGetImageBuffer(sbuf) : NULL;
+	CFTypeRef mark = pb != NULL ? CVBufferCopyAttachment(pb, CFSTR("SweetStillPicture"), NULL) : NULL;
+	bool picture = mark == kCFBooleanTrue;
+
+	say("hooks: the photonic engine's frame %zux%zu: %s", pb != NULL ? CVPixelBufferGetWidth(pb) : 0,
+	    pb != NULL ? CVPixelBufferGetHeight(pb) : 0, picture ? "the photograph, passed on" : "left out");
+	if (mark != NULL) {
+		CFRelease(mark);
+	}
+	if (picture) {
+		gnr_render(self, selector, sbuf, input);
 	}
 }
 
@@ -270,9 +367,6 @@ answer_no(id self, SEL selector)
  * TEST 12 (diagnostic): the preview is solid green while our pictures are sane. What the preview's image queue is
  * given: every 30th buffer's pixel format, size, IOSurface and the bytes at its middle (plane 0 and 1).
  */
-#include <CoreMedia/CoreMedia.h>
-#include <CoreVideo/CoreVideo.h>
-#include <IOSurface/IOSurfaceRef.h>
 
 /*
  * TEST 13: the preview queue's buffers are 420f 828x1792 (portrait) and all zeros: the graph's scale-and-rotate went to
@@ -281,6 +375,43 @@ answer_no(id self, SEL selector)
  * mirrored for the front camera, the middle of the picture cropped to the buffer's shape, nearest neighbour.
  */
 extern CVPixelBufferRef sweet_camera_latest_picture(bool *front);
+
+/* 2026-12-24 (relish): the turn in bands over the processors, each pixel's line of the picture worked out once a buffer */
+#define FILL_BANDS      8
+#define FILL_MAX        4096
+struct fill_job {
+	const uint8_t *sy, *suv;
+	uint8_t *dy, *duv;
+	size_t sys, suvs, dys, duvs, dw, dh, cw, x0;
+	uint32_t luma[FILL_MAX], chroma[FILL_MAX / 2]; /* where each pixel across the screen starts in the picture's planes */
+};
+
+static void
+fill_band(void *context, size_t i)
+{
+	const struct fill_job *j = context;
+	size_t rows = j->dh / 2, first = 2 * (rows * i / FILL_BANDS), end = 2 * (rows * (i + 1) / FILL_BANDS);
+
+	if (i + 1 == FILL_BANDS) {
+		end = j->dh;
+	}
+	for (size_t y = first; y < end; y++) {
+		const uint8_t *s = j->sy + j->x0 + y * j->cw / j->dh;   /* down the screen: along the picture */
+		uint8_t *row = j->dy + y * j->dys;
+
+		for (size_t x = 0; x < j->dw; x++) {
+			row[x] = s[j->luma[x]];
+		}
+	}
+	for (size_t y = first / 2; y < end / 2; y++) {
+		const uint8_t *s = j->suv + ((j->x0 + (2 * y) * j->cw / j->dh) & ~(size_t)1);
+		uint16_t *row = (uint16_t *)(j->duv + y * j->duvs);
+
+		for (size_t x = 0; x < j->dw / 2; x++) {
+			row[x] = *(const uint16_t *)(s + j->chroma[x]);
+		}
+	}
+}
 
 static void
 preview_fill(CMSampleBufferRef sbuf)
@@ -318,27 +449,17 @@ preview_fill(CMSampleBufferRef sbuf)
 			}
 			size_t x0 = (sw - cw) / 2, y0 = (sh - ch) / 2;
 
-			if (sy && suv && dy && duv && dw && dh) {
-				for (size_t y = 0; y < dh; y++) {
-					size_t px = x0 + y * cw / dh;                         /* down the screen: along the picture */
-					uint8_t *row = dy + y * dys;
-					for (size_t x = 0; x < dw; x++) {
-						size_t xx = front ? x : dw - 1 - x;              /* across the screen: up the picture */
-						size_t py = y0 + xx * ch / dw;
-						row[x] = sy[py * sys + px];
-					}
+			if (sy && suv && dy && duv && dw && dh && dw <= FILL_MAX) {
+				struct fill_job job = { sy, suv, dy, duv, sys, suvs, dys, duvs, dw, dh, cw, x0, { 0 }, { 0 } };
+				for (size_t x = 0; x < dw; x++) {
+					size_t xx = front ? x : dw - 1 - x;                      /* across the screen: up the picture */
+					job.luma[x] = (uint32_t)((y0 + xx * ch / dw) * sys);
 				}
-				for (size_t y = 0; y < dh / 2; y++) {
-					size_t px = (x0 + (2 * y) * cw / dh) & ~(size_t)1;
-					uint8_t *row = duv + y * duvs;
-					for (size_t x = 0; x < dw / 2; x++) {
-						size_t xx = front ? 2 * x : dw - 2 - 2 * x;
-						size_t py = (y0 + xx * ch / dw) / 2;
-						const uint8_t *c = suv + py * suvs + px;
-						row[2 * x] = c[0];
-						row[2 * x + 1] = c[1];
-					}
+				for (size_t x = 0; x < dw / 2; x++) {
+					size_t xx = front ? 2 * x : dw - 2 - 2 * x;
+					job.chroma[x] = (uint32_t)((y0 + xx * ch / dw) / 2 * suvs);
 				}
+				dispatch_apply_f(FILL_BANDS, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, fill_band);
 				static bool said;
 				if (!said) {
 					said = true;
@@ -360,6 +481,104 @@ preview_fill(CMSampleBufferRef sbuf)
  * there) turns the preview fill off, to see what the scaler gives by itself.
  */
 static IMP original_transfer_render;
+
+/*
+ * 2026-12-24 (relish, 7T Pro 5G): the Preview Scaler's input is already the screen's size and format (828x1792 420f), but without the
+ * ISP's zoom metadata it works out a crop of NaNs, goes over a 16x16 picture, and VideoToolbox answers -21774 (vImage's buffer size
+ * mismatch): every preview frame dropped, a black preview. Its output is made here: a buffer of ours, drawn by preview_fill(), with
+ * the input's time and attachments.
+ */
+static bool preview_made_here;
+
+static bool
+preview_scaler(id self, CMSampleBufferRef sbuf)
+{
+	static CVPixelBufferPoolRef pool;
+	static size_t pw, ph;
+	static OSType pf;
+	CVImageBufferRef in = sbuf != NULL ? CMSampleBufferGetImageBuffer(sbuf) : NULL;
+	CVPixelBufferRef pb = NULL;
+	CMSampleBufferRef out = NULL;
+	CMVideoFormatDescriptionRef format = NULL;
+	CMSampleTimingInfo timing;
+	id node_output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+
+	if (in == NULL || node_output == nil || CFGetTypeID(in) != CVPixelBufferGetTypeID()) {
+		return false;
+	}
+	size_t w = CVPixelBufferGetWidth(in), h = CVPixelBufferGetHeight(in);
+	OSType f = CVPixelBufferGetPixelFormatType(in);
+	if (f != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange && f != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+		return false;
+	}
+	/* the picture the GPU drew with the camera's newest (camera_device.c); without one, the processors turn that here */
+	bool drawn = (pb = sweet_camera_take_preview(w, h, f)) != NULL;
+	if (!drawn && (pool == NULL || w != pw || h != ph || f != pf)) {
+		int v[3] = { (int)w, (int)h, (int)f };
+		CFStringRef keys[3] = { kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey };
+		CFMutableDictionaryRef a = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFDictionaryRef none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		for (int i = 0; i < 3; i++) {
+			CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &v[i]);
+			CFDictionarySetValue(a, keys[i], n);
+			CFRelease(n);
+		}
+		CFDictionarySetValue(a, kCVPixelBufferIOSurfacePropertiesKey, none);
+		if (pool != NULL) {
+			CVPixelBufferPoolRelease(pool);
+			pool = NULL;
+		}
+		CVReturn r = CVPixelBufferPoolCreate(NULL, NULL, a, &pool);
+		CFRelease(none);
+		CFRelease(a);
+		pw = w;
+		ph = h;
+		pf = f;
+		say("hooks: the Preview Scaler's pictures made here: %zux%zu (%d)", w, h, r);
+	}
+	if (!drawn && (pool == NULL || CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) != kCVReturnSuccess)) {
+		return false;
+	}
+	CVBufferPropagateAttachments(in, pb);
+	if (CMSampleBufferGetSampleTimingInfo(sbuf, 0, &timing) != noErr) {
+		timing.duration = kCMTimeInvalid;
+		timing.decodeTimeStamp = kCMTimeInvalid;
+		timing.presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(sbuf);
+	}
+	OSStatus e = CMVideoFormatDescriptionCreateForImageBuffer(NULL, pb, &format);
+	if (e == noErr) {
+		e = CMSampleBufferCreateReadyWithImageBuffer(NULL, pb, format, &timing, &out);
+	}
+	if (e == noErr && out != NULL) {
+		for (CMAttachmentMode m = kCMAttachmentMode_ShouldNotPropagate; m <= kCMAttachmentMode_ShouldPropagate; m++) {
+			CFDictionaryRef d = CMCopyDictionaryOfAttachments(NULL, sbuf, m);
+			if (d != NULL) {
+				CMSetAttachments(out, d, m);
+				CFRelease(d);
+			}
+		}
+		if (!drawn) {
+			preview_fill(out);
+		}
+		preview_made_here = true;
+		((void (*)(id, SEL, CMSampleBufferRef))objc_msgSend)(node_output, sel_registerName("emitSampleBuffer:"), out);
+	} else {
+		static bool said;
+		if (!said) {
+			said = true;
+			say("hooks: the Preview Scaler's sample buffer could not be made (%d)", (int)e);
+		}
+	}
+	bool done = e == noErr && out != NULL;
+	if (out != NULL) {
+		CFRelease(out);
+	}
+	if (format != NULL) {
+		CFRelease(format);
+	}
+	CVPixelBufferRelease(pb);
+	return done;
+}
 
 static void
 rect_text(CFTypeRef v, char *out, size_t size)
@@ -413,6 +632,15 @@ transfer_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 		    name, object_getClassName(self), (int)(f >> 24), (int)(f >> 16 & 255), (int)(f >> 8 & 255), (int)(f & 255),
 		    pb ? CVPixelBufferGetWidth(pb) : 0, pb ? CVPixelBufferGetHeight(pb) : 0, tp, tv);
 	}
+	id node_name = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("name"));
+	if (node_name != nil && CFEqual((CFStringRef)node_name, CFSTR("Preview Scaler")) && preview_scaler(self, sbuf)) {
+		return;
+	}
+	/* on its way to the photonic engine, which photonic_render replaces: as it is (a converted copy would lose the mark, too) */
+	if (node_name != nil && CFEqual((CFStringRef)node_name, CFSTR("Passthrough Still Image Format Converter"))) {
+		gnr_render(self, selector, sbuf, input);
+		return;
+	}
 	((void (*)(id, SEL, CMSampleBufferRef, id))original_transfer_render)(self, selector, sbuf, input);
 }
 
@@ -422,7 +650,7 @@ queue_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 {
 	static unsigned n;
 
-	if (access("/var/tmp/sweetcam.nofill", F_OK) != 0) {
+	if (!preview_made_here && access("/var/tmp/sweetcam.nofill", F_OK) != 0) {
 		preview_fill(sbuf);
 	}
 	if (sbuf != NULL && n++ % 30 == 0 && n < 400) {
@@ -471,6 +699,248 @@ change_semantic_style(id self, SEL selector, id style, bool animated)
 	}
 }
 
+/*
+ * 2026-12-24 (relish): cameracaptured ends itself (SIGTRAP in _timedOutWaitingForOperationToComplete...) when a graph has not stopped
+ * after 10 s, and its crash report does not say what it waited for. It asks the nodes to blame for their briefName just before.
+ */
+static IMP original_graph_stop, original_brief_name, original_source_brief_name;
+static uint64_t graph_stop_began;       /* mach time; 0: none under way */
+
+static long
+graph_stop(id self, SEL selector, void *error)
+{
+	__atomic_store_n(&graph_stop_began, mach_absolute_time(), __ATOMIC_RELAXED);
+	long r = ((long (*)(id, SEL, void *))original_graph_stop)(self, selector, error);
+	__atomic_store_n(&graph_stop_began, 0, __ATOMIC_RELAXED);
+	return r;
+}
+
+static void
+blame(id node)
+{
+	uint64_t began = __atomic_load_n(&graph_stop_began, __ATOMIC_RELAXED);
+	mach_timebase_info_data_t tb;
+	char text[200] = "?";
+
+	mach_timebase_info(&tb);
+	if (began == 0 || (mach_absolute_time() - began) * tb.numer / tb.denom < 9000000000ull) {
+		return;
+	}
+	id d = ((id (*)(id, SEL))objc_msgSend)(node, sel_registerName("description"));
+	if (d != nil) {
+		CFStringGetCString((CFStringRef)d, text, sizeof(text), kCFStringEncodingUTF8);
+	}
+	say("GRAPH STOP TIMED OUT, waiting for: %s %s", object_getClassName(node), text);
+}
+
+static id
+brief_name(id self, SEL selector)
+{
+	blame(self);
+	return ((id (*)(id, SEL))original_brief_name)(self, selector);
+}
+
+static id
+source_brief_name(id self, SEL selector)
+{
+	blame(self);
+	return ((id (*)(id, SEL))original_source_brief_name)(self, selector);
+}
+
+/*
+ * 2026-12-26 (relish, the Camera app's 0.5x): for the iPhone 14 Pro the app wants "Back Triple Camera" and takes the wide alone without
+ * it. Apple's is three streams at once with a switch-over between them; our kernel drives one sensor at a time, and camera_device.c
+ * changes them behind the zoom. So the combined camera has two faces. In here it is a second "Back Camera" source of one stream
+ * (combined_sources adds it wherever the ultra-wide and telephoto are there); apps are told of a triple camera (combined_attributes),
+ * and what they connect with it says triple again, which connection_decoded turns back, noting which of the two it was.
+ *
+ * iOS keeps the list of sources in a preference for its next start and then loads this file only once a camera is used: too late for the
+ * second face. The preference is taken away a little after it was made (it is read back at once), and if one is there when this file is
+ * loaded, the service begins again without it.
+ */
+#define COMBINED_ID     CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:7")
+#define COMBINED_NAME   CFSTR("Back Triple Camera")
+#define TYPE_WIDE       2
+#define TYPE_TELE       3
+#define TYPE_ULTRA      7
+#define TYPE_TRIPLE     9
+#define SOURCES_KEY     CFSTR("CaptureSourceInfo")
+#define SOURCES_DOMAIN  CFSTR("com.apple.cameracapture.volatile")
+volatile bool sweet_combined_camera;
+
+static bool
+sources_forgotten(void)
+{
+	CFPropertyListRef left;
+
+	CFPreferencesSetValue(SOURCES_KEY, NULL, SOURCES_DOMAIN, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	CFPreferencesSynchronize(SOURCES_DOMAIN, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	left = CFPreferencesCopyValue(SOURCES_KEY, SOURCES_DOMAIN, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	if (left != NULL) {
+		CFRelease(left);
+		return false;
+	}
+	return true;
+}
+
+static void
+forget_sources(void *context)
+{
+	(void)context;
+	if (!sources_forgotten()) {
+		say("hooks: iOS's kept list of cameras does not go away: no combined camera at the next start");
+	}
+}
+
+/* the camera a source's dictionary is for, 0 if it is none of ours */
+static int
+source_type(CFTypeRef info, CFDictionaryRef *attributes)
+{
+	CFTypeRef a = info != NULL && CFGetTypeID(info) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(info, CFSTR("Attributes")) : NULL;
+	CFTypeRef n = a != NULL && CFGetTypeID(a) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(a, CFSTR("DeviceType")) : NULL;
+	int type = 0;
+
+	if (n != NULL && CFGetTypeID(n) == CFNumberGetTypeID()) {
+		CFNumberGetValue(n, kCFNumberIntType, &type);
+		*attributes = a;
+	}
+	return type;
+}
+
+static bool
+is_combined(CFDictionaryRef attributes)
+{
+	CFTypeRef unique = CFDictionaryGetValue(attributes, CFSTR("UniqueID"));
+	return unique != NULL && CFEqual(unique, COMBINED_ID);
+}
+
+static IMP original_sources;
+static id
+combined_sources(id self, SEL selector, CFArrayRef infos, id settings)
+{
+	CFDictionaryRef wide = NULL, wide_attributes = NULL;
+	bool tele = false, ultra = false, there = false;
+	CFMutableArrayRef all = NULL;
+
+	for (CFIndex i = 0; infos != NULL && i < CFArrayGetCount(infos); i++) {
+		CFDictionaryRef info = CFArrayGetValueAtIndex(infos, i), attributes = NULL;
+		int type = source_type(info, &attributes);
+
+		if (attributes == NULL) {
+			continue;
+		}
+		there = there || is_combined(attributes);
+		tele = tele || type == TYPE_TELE;
+		ultra = ultra || type == TYPE_ULTRA;
+		CFTypeRef name = CFDictionaryGetValue(attributes, CFSTR("NonLocalizedName"));
+		if (type == TYPE_WIDE && wide == NULL && name != NULL && CFEqual(name, CFSTR("Back Camera"))) {
+			wide = info;
+			wide_attributes = attributes;
+		}
+	}
+	if (wide != NULL && tele && ultra && !there) {
+		CFMutableDictionaryRef a = CFDictionaryCreateMutableCopy(NULL, 0, wide_attributes);
+		CFMutableDictionaryRef info = CFDictionaryCreateMutableCopy(NULL, 0, wide);
+
+		CFDictionarySetValue(a, CFSTR("UniqueID"), COMBINED_ID);
+		CFDictionarySetValue(info, CFSTR("Attributes"), a);
+		all = CFArrayCreateMutableCopy(NULL, 0, infos);
+		CFArrayAppendValue(all, info);          /* last: whoever looks for a wide camera finds the plain one */
+		CFRelease(info);
+		CFRelease(a);
+		say("hooks: the back cameras offered as one, too: the triple camera");
+	}
+	if (there || all != NULL) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+		    NULL, forget_sources);
+	}
+	id made = ((id (*)(id, SEL, CFArrayRef, id))original_sources)(self, selector, all != NULL ? all : infos, settings);
+	if (all != NULL) {
+		CFRelease(all);
+	}
+	return made;
+}
+
+static IMP original_attributes;
+static CFDictionaryRef
+combined_attributes(id self, SEL selector)
+{
+	static pthread_mutex_t face_lock = PTHREAD_MUTEX_INITIALIZER;
+	static CFDictionaryRef of, face;        /* (kept for good: there is one) */
+	CFDictionaryRef own = ((CFDictionaryRef (*)(id, SEL))original_attributes)(self, selector), answer;
+
+	if (own == NULL || !is_combined(own)) {
+		return own;
+	}
+	pthread_mutex_lock(&face_lock);
+	if (of != own) {
+		int type = TYPE_TRIPLE;
+		double over[2] = { 2, 6 };      /* the app's 1x and 3x */
+		CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &type);
+		const void *o[2] = { CFNumberCreate(NULL, kCFNumberDoubleType, &over[0]), CFNumberCreate(NULL, kCFNumberDoubleType, &over[1]) };
+		CFArrayRef switch_over = CFArrayCreate(NULL, o, 2, &kCFTypeArrayCallBacks);
+		CFMutableDictionaryRef d = CFDictionaryCreateMutableCopy(NULL, 0, own);
+
+		CFDictionarySetValue(d, CFSTR("DeviceType"), n);
+		CFDictionarySetValue(d, CFSTR("NonLocalizedName"), COMBINED_NAME);
+		CFDictionarySetValue(d, CFSTR("LocalizedName"), COMBINED_NAME);
+		CFDictionarySetValue(d, CFSTR("BravoSwitchOverVideoZoomFactors"), switch_over);
+		CFDictionarySetValue(d, CFSTR("BravoSwitchOverVideoZoomFactorsWithoutFudge"), switch_over);
+		CFRelease(switch_over);
+		CFRelease(o[0]);
+		CFRelease(o[1]);
+		CFRelease(n);
+		of = CFRetain(own);
+		face = d;
+	}
+	answer = face;
+	pthread_mutex_unlock(&face_lock);
+	return answer;
+}
+
+static IMP original_connection;
+static id
+connection_decoded(id self, SEL selector, void *encoding)
+{
+	id made = ((id (*)(id, SEL, void *))original_connection)(self, selector, encoding);
+	int type = made != nil ? ((int (*)(id, SEL))objc_msgSend)(made, sel_registerName("underlyingDeviceType")) : 0;
+
+	if (type == TYPE_TRIPLE) {
+		((void (*)(id, SEL, int))objc_msgSend)(made, sel_registerName("setUnderlyingDeviceType:"), TYPE_WIDE);
+	}
+	if ((type == TYPE_TRIPLE || type == TYPE_WIDE) && sweet_combined_camera != (type == TYPE_TRIPLE)) {
+		sweet_combined_camera = type == TYPE_TRIPLE;
+		say("hooks: the zoom is the %s camera's from here", sweet_combined_camera ? "triple" : "wide");
+	}
+	return made;
+}
+
+/*
+ * 2026-12-26 (relish): at every start CMCapture sets up each of iOS's photo processors on a queue of its own, to have their GPU programs
+ * built early: some 1400 of them, a processor busy for minutes and the service at 1.3 GB (its --check: 50 MB more every two seconds).
+ * Our photograph does not go through those processors. One whose bundle is not there is left out, by CMCapture's own check: on that
+ * queue, and only there, none is.
+ */
+static IMP original_file_exists;
+static BOOL
+file_exists(id self, SEL selector, CFStringRef path)
+{
+	static bool told;
+
+	if (path != NULL && CFStringHasPrefix(path, CFSTR("/System/Library/VideoProcessors/"))) {
+		const char *queue = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+
+		if (queue != NULL && strcmp(queue, "com.apple.coremedia.precompilation") == 0) {
+			if (!told) {
+				told = true;
+				say("hooks: iOS's photo processors are not set up ahead of time");
+			}
+			return NO;
+		}
+	}
+	return ((BOOL (*)(id, SEL, CFStringRef))original_file_exists)(self, selector, path);
+}
+
 static struct replacement {
 	const char *class_name, *selector;
 	IMP replacement, *original;
@@ -482,7 +952,10 @@ static struct replacement {
 	{ "BWAudioSourceNode", "start:", (IMP)audio_source_start, &original_audio_source_start, true, false },
 	{ "BWAudioSourceNode", "_generateSamples", (IMP)audio_generate_samples, NULL, true, false },
 	{ "BWNodeOutput", "emitSampleBuffer:", (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
+	{ "BWNodeOutput", "emitDroppedSample:", (IMP)emit_dropped, &original_emit_dropped, true, false },
+	{ "BWNodeOutput", "emitNodeError:", (IMP)emit_error, &original_emit_error, true, false },
 	{ "BWGNRNode", "renderSampleBuffer:forInput:", (IMP)gnr_render, NULL, true, false },
+	{ "BWPhotonicEngineNode", "renderSampleBuffer:forInput:", (IMP)photonic_render, NULL, true, false },
 	{ "BWMultiFilterThumbnailNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)thumbnail_prepare, NULL, true, false },
 	{ "FigCaptureStillImageSettings", "qualityPrioritization", (IMP)quality_prioritization, &original_quality_prioritization, true, false },
 	{ "BWMultiStreamCameraSourceNodeConfiguration", "sensorRawStillImageOutputEnabled", (IMP)output_off, NULL, true, false },
@@ -501,6 +974,14 @@ static struct replacement {
 	{ "FigCaptureMovieFileSinkPipelineConfiguration", "smartStyleRenderingEnabled", (IMP)answer_no, NULL, true, false },
 	{ "BWStreamingFilterNode", "changeToSemanticStyle:animated:", (IMP)change_semantic_style, NULL, true, false },
 	{ "BWPixelTransferNode", "renderSampleBuffer:forInput:", (IMP)transfer_render, &original_transfer_render, true, false },
+	{ "FigCaptureSourceBackingsProvider", "initWithSourceInfoDictionaries:commonSettings:", (IMP)combined_sources, &original_sources, true,
+	  false },
+	{ "FigCaptureSourceExtendedAttributes", "attributesDictionary", (IMP)combined_attributes, &original_attributes, true, false },
+	{ "FigCaptureConnectionConfiguration", "initWithXPCEncoding:", (IMP)connection_decoded, &original_connection, true, false },
+	{ "NSFileManager", "fileExistsAtPath:", (IMP)file_exists, &original_file_exists, true, false },
+	{ "BWGraph", "stop:", (IMP)graph_stop, &original_graph_stop, true, false },
+	{ "BWNode", "briefName", (IMP)brief_name, &original_brief_name, true, false },
+	{ "BWMultiStreamCameraSourceNode", "briefName", (IMP)source_brief_name, &original_source_brief_name, true, false },
 };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -681,6 +1162,22 @@ hooks_init(void)
 	if (name == NULL || strcmp(name, "cameracaptured") != 0) {
 		say("hooks: in %s, not cameracaptured: none made", name ? name : "?");
 		return;
+	}
+	CFPropertyListRef kept = CFPreferencesCopyValue(SOURCES_KEY, SOURCES_DOMAIN, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	if (kept != NULL) {
+		CFRelease(kept);
+		static const char again[] = "/var/tmp/sweetcam.again";
+		struct stat st;
+		bool lately = stat(again, &st) == 0 && time(NULL) - st.st_mtime < 30;  /* (never round and round) */
+		int fd = open(again, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+
+		if (fd >= 0) {
+			close(fd);
+		}
+		if (sources_forgotten() && !lately && fd >= 0) {
+			say("hooks: this start took iOS's kept list of cameras, without the combined one: the service begins again");
+			_exit(0);
+		}
 	}
 	replace_all();
 	metal_device_additions();
