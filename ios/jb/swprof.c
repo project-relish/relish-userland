@@ -1,6 +1,7 @@
 /*
  * swprof: what a thread does, with the time of every sample, so that it can be cut to moments of a played swipe (ProjectRelish scripts/ios/swipe-prof.sh, .py).
- *   swprof SECONDS INTERVAL_US NAME[:THREAD]...     THREAD: m the main thread (default), b the busiest during the first second
+ *   swprof SECONDS INTERVAL_US NAME[:THREAD]...     THREAD: m the main thread (default), b the busiest during the first second,
+ *                                                f the thread that draws a game (priority 50, relish-gpu 437); its waits are written too, as W lines
  * Each target is suspended for some tens of microseconds a sample; everything is kept in memory and written at the end:
  *   "Q index name pid tid", "S index time_us running pc lr ret..." (time as the kernel's play and hitch records), then the images as tsample does. MIT.
  */
@@ -56,7 +57,7 @@ static void *work(void *arg)
 		mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
 		if (thread_info(t->th, THREAD_BASIC_INFO, (thread_info_t)&b, &c))
 			break;
-		if (b.run_state == TH_STATE_RUNNING && thread_suspend(t->th) == KERN_SUCCESS) {
+		if ((b.run_state == TH_STATE_RUNNING || t->how == 'f') && thread_suspend(t->th) == KERN_SUCCESS) {
 			struct smp *s = &t->s[t->n];
 			arm_thread_state64_t st;
 			c = ARM_THREAD_STATE64_COUNT;
@@ -68,7 +69,7 @@ static void *work(void *arg)
 					want /= 2, got = 0;
 				thread_resume(t->th);
 				s->at = at;
-				s->run = 1;
+				s->run = b.run_state == TH_STATE_RUNNING;
 				s->n = 0;
 				s->pc[s->n++] = __darwin_arm_thread_state64_get_pc(st) & MASK;
 				s->pc[s->n++] = __darwin_arm_thread_state64_get_lr(st) & MASK;
@@ -122,7 +123,7 @@ int main(int argc, char **argv)
 	pthread_t p[4];
 	int nt = 0;
 	if (argc < 4)
-		return fprintf(stderr, "usage: swprof SECONDS INTERVAL_US NAME[:m|b]...\n"), 2;
+		return fprintf(stderr, "usage: swprof SECONDS INTERVAL_US NAME[:m|b|f]...\n"), 2;
 	mach_timebase_info(&tb);
 	const int secs = atoi(argv[1]);
 	interval = atoi(argv[2]);
@@ -155,6 +156,20 @@ int main(int argc, char **argv)
 					m = u, best = k;
 			}
 		}
+		if (x->how == 'f') {
+			unsigned k = 0;
+			for (; k < n; k++) {
+				thread_extended_info_data_t e;
+				mach_msg_type_number_t ec = THREAD_EXTENDED_INFO_COUNT;
+				if (thread_info(th[k], THREAD_EXTENDED_INFO, (thread_info_t)&e, &ec) == KERN_SUCCESS && e.pth_priority == 50 && strncmp(e.pth_name, "relish", 6))
+					break;
+			}
+			if (k == n) {
+				fprintf(stderr, "no thread that draws in %s (priority 50)\n", x->name);
+				continue;
+			}
+			best = k;
+		}
 		x->th = th[best];
 		thread_identifier_info_data_t id;
 		mach_msg_type_number_t c = THREAD_IDENTIFIER_INFO_COUNT;
@@ -174,7 +189,7 @@ int main(int argc, char **argv)
 		images(&t[i]);
 		for (uint32_t k = 0; k < t[i].n; k++) {
 			const struct smp *s = &t[i].s[k];
-			printf("S %d %llu", i, s->at);
+			printf("%c %d %llu", s->run ? 'S' : 'W', i, s->at);
 			for (uint32_t d = 0; d < s->n; d++)
 				printf(" %llx", s->pc[d]);
 			printf("\n");
