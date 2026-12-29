@@ -7,8 +7,8 @@
 	<key>CFBundleName</key><string>Relish</string>
 	<key>CFBundleDisplayName</key><string>Relish</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleVersion</key><string>1</string>
-	<key>CFBundleShortVersionString</key><string>1.0</string>
+	<key>CFBundleVersion</key><string>4</string>
+	<key>CFBundleShortVersionString</key><string>1.2</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 	<key>MinimumOSVersion</key><string>16.0</string>
@@ -34,6 +34,26 @@
 			</array>
 		</dict>
 	</dict>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key><string>iOS app</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Owner</string>
+			<key>LSItemContentTypes</key><array><string>com.apple.itunes.ipa</string></array>
+		</dict>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key><string>com.apple.itunes.ipa</string>
+			<key>UTTypeDescription</key><string>iOS app</string>
+			<key>UTTypeConformsTo</key><array><string>public.data</string><string>public.archive</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict><key>public.filename-extension</key><array><string>ipa</string></array></dict>
+		</dict>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key><false/>
 	<key>LSRequiresIPhoneOS</key><true/>
 	<key>DTPlatformName</key><string>iphoneos</string>
 	<key>DTSDKName</key><string>iphoneos27.2</string>

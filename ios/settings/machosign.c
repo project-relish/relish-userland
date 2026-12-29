@@ -534,7 +534,7 @@ macho_sign(const uint8_t *d, uint64_t len, const char *ident, const char *xml, s
 				lowest = off;
 		}
 	}
-	if (bad)
+	if (bad || p != 32 + (uint64_t)le32(d + 20))		/* they end where the header says: ours goes there */
 		return "its load commands are damaged";
 	if (!linkedit)
 		return "it has no __LINKEDIT";

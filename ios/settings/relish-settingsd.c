@@ -8,6 +8,18 @@
  * One request a connection, one line: "get", "set KEY VALUE" or "do ACTION"; the answer is lines, the last one "ok" or "error WHY".
  * Only root and the app itself are answered (the peer's uid and executable).
  *
+ * "app ..." is for apps from IPA files: relish-ipa (relish-ipa.m) does the work and answers on the connection itself, with "progress" lines on the way:
+ *   app list | app look NAME | app install MEMORY JIT NAME | app install-system MEMORY JIT NAME | app set MEMORY JIT BUNDLEID | app remove BUNDLEID |
+ *   app user BUNDLEID | app system BUNDLEID
+ * NAME is a file in INBOX, where the Relish app puts it; never a path.
+ *
+ * "update ..." is for relish-server on the user's computer: relish-update (relish-update.c) does it, the same way:
+ *   update status | ios | ipas | forget | driver | helpers | pair HOST CODE | build boot SYSTEMS 0|1 | build helpers | wait JOB | boot NAME | ipa NAME
+ * "clean status | now": relish-clean (relish-clean.c), the logs. It also runs by itself: soon after the start, at once when the disk is nearly full (before
+ * SpringBoard trips over it), then every hour; it warns on the screen when little is left.
+ * "tweaks status | install | remove | on | off": relish-tweaks (relish-tweaks.m), Sileo and the tweak loader. The kernel lets loaded code be changed
+ * (kern.sweet_tweaks) only while TWEAKS is there, set here at every start.
+ *
  * The size: the kernel (kern.sweet_fb_size), MobileGestalt's saved answers (mgtool), then backboardd starts anew and with it
  * SpringBoard and every app. A new size is on trial until the app is opened at it (it was seen): if SpringBoard does not stay up, or
  * the phone is restarted before that, it goes back to 828x1792.
@@ -27,6 +39,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -45,7 +59,9 @@ int proc_pidpath(int pid, void *buffer, uint32_t size);
 #define CONF "/var/local/relish-settings.conf"
 #define APP "/Applications/Relish.app/Relish"
 #define BIN "/var/local/bin/"
+#define TWEAKS "/var/local/tweaks/on"
 #define SAFE_SIZE "828x1792"
+#define INBOX "/private/var/mobile/Library/Relish/Inbox/"
 
 enum { SIZE, HZ, BOOST, FULLSPEED, OFFSAVE, WIFISLEEP, DISKSLEEP, TRIAL, NKEYS };
 static struct {
@@ -386,6 +402,196 @@ answer(int fd, const char *f, ...)
 	(void)write(fd, b, (size_t)n);
 }
 
+struct job {
+	int fd;
+	const char *exe;	/* in BIN */
+	char *v[7];		/* the last stays NULL */
+};
+
+static void *
+app_job(void *arg)
+{
+	extern char **environ;
+	struct job *j = arg;
+	posix_spawn_file_actions_t f;
+	pid_t pid;
+	int st = -1;
+	char path[64];
+	snprintf(path, sizeof(path), BIN "%s", j->exe);
+	posix_spawn_file_actions_init(&f);
+	posix_spawn_file_actions_addopen(&f, 0, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_adddup2(&f, j->fd, 1);
+	/* a group of its own: launchd ends ours when relish-settingsd is replaced, and this may be writing boot_b */
+	posix_spawnattr_t at;
+	posix_spawnattr_init(&at);
+	(void)posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+	const int e = posix_spawn(&pid, path, &f, &at, j->v, environ);
+	posix_spawnattr_destroy(&at);
+	posix_spawn_file_actions_destroy(&f);
+	while (!e && waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+	if (e || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		say("%s %s: %s, status %#x", j->exe, j->v[1], e ? strerror(e) : "stopped", (unsigned)st);
+		answer(j->fd, "error %s\n", e == ENOENT ? "Its program is not on the phone. Run app-install.sh again." : "It stopped before the end. Try again.");
+	}
+	close(j->fd);
+	for (int i = 0; i < 6; i++)
+		free(j->v[i]);
+	free(j);
+	return NULL;
+}
+
+/* its connection is the job's from here on: 1; or 0 */
+static int
+start(struct job *j)
+{
+	pthread_t t;
+	const int fd = j->fd;
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+	if (pthread_create(&t, NULL, app_job, j) != 0) {
+		for (int i = 0; i < 6; i++)
+			free(j->v[i]);
+		free(j);
+		answer(fd, "error no memory\n");
+		return 0;
+	}
+	pthread_detach(t);
+	return 1;
+}
+
+/* LINE: what follows "update ". relish-update looks at the words itself; here only: known verbs, each with its number of words */
+static int
+update_request(int fd, char *line)
+{
+	static const struct { const char *verb; int words; } known[] = { { "status", 0 }, { "ios", 0 }, { "ipas", 0 }, { "forget", 0 }, { "driver", 0 }, { "helpers", 0 },
+		{ "pair", 2 }, { "wait", 1 }, { "boot", 1 }, { "ipa", 1 }, { "build boot", 2 }, { "build helpers", 0 } };
+	struct job *j = calloc(1, sizeof(*j));
+	int k = -1, n = 0;
+	const char *rest = NULL;
+	for (int i = 0; i < (int)(sizeof(known) / sizeof(known[0])); i++) {
+		const size_t l = strlen(known[i].verb);
+		if (!strncmp(line, known[i].verb, l) && line[l] == (known[i].words ? ' ' : 0)) {
+			k = i;
+			rest = line + l + (known[i].words != 0);
+		}
+	}
+	if (!j || k < 0) {
+		free(j);
+		answer(fd, "error no such request\n");
+		return 0;
+	}
+	if (k > 2 && strcmp(known[k].verb, "pair"))	/* the pairing code is not for the log */
+		say("update %s", line);
+	j->exe = "relish-update";
+	j->fd = fd;
+	j->v[n++] = strdup(j->exe);
+	char *verb = strdup(known[k].verb), *v = verb;
+	for (char *w; (w = strsep(&v, " ")) != NULL;)
+		j->v[n++] = strdup(w);
+	free(verb);
+	if (known[k].words == 1)		/* a name may have spaces */
+		j->v[n++] = strdup(rest);
+	else if (known[k].words == 2) {
+		const char *sp = strchr(rest, ' ');
+		j->v[n++] = sp ? strndup(rest, (size_t)(sp - rest)) : strdup(rest);
+		j->v[n++] = strdup(sp ? sp + 1 : "");
+	}
+	return start(j);
+}
+
+/* VERB: what follows "clean " */
+static int
+clean_request(int fd, const char *verb)
+{
+	struct job *j = !strcmp(verb, "status") || !strcmp(verb, "now") ? calloc(1, sizeof(*j)) : NULL;
+	if (!j) {
+		answer(fd, "error no such request\n");
+		return 0;
+	}
+	j->exe = "relish-clean";
+	j->fd = fd;
+	j->v[0] = strdup(j->exe);
+	j->v[1] = strdup(verb);
+	return start(j);
+}
+
+static void *
+clean_watch(void *arg)
+{
+	struct statfs f;
+	(void)arg;
+	/* nearly full: now. Else when the start is over */
+	if (statfs("/private/var", &f) != 0 || (long long)f.f_bavail * f.f_bsize > 700LL << 20)
+		sleep(300);
+	for (;;) {
+		(void)run(BIN "relish-clean", "auto", NULL, NULL, NULL);
+		sleep(3600);
+	}
+	return NULL;
+}
+
+/* VERB: what follows "tweaks " */
+static int
+tweaks_request(int fd, const char *verb)
+{
+	static const char *const known[] = { "status", "install", "remove", "on", "off" };
+	struct job *j = NULL;
+	for (int i = 0; !j && i < 5; i++)
+		if (!strcmp(verb, known[i]))
+			j = calloc(1, sizeof(*j));
+	if (!j) {
+		answer(fd, "error no such request\n");
+		return 0;
+	}
+	if (strcmp(verb, "status"))
+		say("tweaks %s", verb);
+	j->exe = "relish-tweaks";
+	j->fd = fd;
+	j->v[0] = strdup(j->exe);
+	j->v[1] = strdup(verb);
+	return start(j);
+}
+
+/* LINE: what follows "app ". 1: the connection is the job's now */
+static int
+app_request(int fd, char *line)
+{
+	const char *verb = strsep(&line, " ");
+	const int install = !strcmp(verb, "install") || !strcmp(verb, "install-system");
+	const int two = install || !strcmp(verb, "set"), file = install || !strcmp(verb, "look");
+	const char *m = two && line ? strsep(&line, " ") : NULL, *jit = two && line ? strsep(&line, " ") : NULL;
+	const char *what = line;
+	const int plain = !strcmp(verb, "list");
+	char path[1024];
+	if ((!plain && !two && !file && strcmp(verb, "remove") && strcmp(verb, "user") && strcmp(verb, "system")) || (plain ? what != NULL : !what || !what[0] || what[0] == '-') ||
+	    (two && (!m || !jit || (strcmp(m, "0") && strcmp(m, "1")) || (strcmp(jit, "0") && strcmp(jit, "1")))) ||
+	    (file && (!what || what[0] == '.' || strchr(what, '/')))) {
+		answer(fd, "error no such request\n");
+		return 0;
+	}
+	if (file) {
+		snprintf(path, sizeof(path), INBOX "%s", what);
+		what = path;
+	}
+	struct job *j = calloc(1, sizeof(*j));
+	if (!j)
+		return 0;
+	int n = 0;
+	j->exe = "relish-ipa";
+	j->fd = fd;
+	j->v[n++] = strdup("relish-ipa");
+	j->v[n++] = strdup(verb);
+	if (two) {
+		j->v[n++] = strdup(m);
+		j->v[n++] = strdup(jit);
+	}
+	if (what)
+		j->v[n++] = strdup(what);
+	if (strcmp(verb, "list"))
+		say("app %s%s%s%s%s %s", verb, two ? " " : "", two ? m : "", two ? " " : "", two ? jit : "", what);
+	return start(j);
+}
+
 static void
 request(int fd, char *line, int from_app)
 {
@@ -410,6 +616,13 @@ request(int fd, char *line, int from_app)
 		} else if (!strcmp(a, "wifi")) {
 			answer(fd, notify_post("com.sweet.wland.reset") == 0 ? "ok\n" : "error not sent\n");
 		} else if (!strcmp(a, "restart") || !strcmp(a, "bootloader")) {
+			/* relish-update has it while it writes boot_b: a restart then would leave the phone without a boot image. Kept until we are gone */
+			const int lk = open("/var/local/relish-update.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+			if (lk >= 0 && flock(lk, LOCK_EX | LOCK_NB) != 0) {
+				close(lk);
+				answer(fd, "error An update is being installed. Wait until it is done.\n");
+				return;
+			}
 			answer(fd, "ok\n");
 			sync();
 			usleep(500000);
@@ -417,6 +630,8 @@ request(int fd, char *line, int from_app)
 				(void)run("/var/jb/usr/sbin/reboot", NULL, NULL, NULL, NULL);
 			else
 				(void)run(BIN "rebootbl", NULL, NULL, NULL, NULL);
+			if (lk >= 0)
+				close(lk);
 		} else
 			answer(fd, "error no such action\n");
 		return;
@@ -497,6 +712,8 @@ serve(void)
 	pthread_t t;
 	int s = sock(&a), changed = 0;
 	signal(SIGPIPE, SIG_IGN);
+	if (access(TWEAKS, F_OK) == 0)		/* first of all: the loader in SpringBoard waits for it, 3 s at most */
+		(void)sys_int("kern.sweet_tweaks", 1);
 	load();
 	struct stat st;
 	struct timeval boot = { 0, 0 };
@@ -516,6 +733,8 @@ serve(void)
 		say(SOCK ": %s", strerror(errno));
 		return 1;
 	}
+	if (pthread_create(&t, NULL, clean_watch, NULL) == 0)
+		pthread_detach(t);
 	/* the size at once, in time for SpringBoard if possible: the display's page flipping starts a little after the kernel */
 	for (int i = 0; i < 100; i++) {
 		const int e = apply(SIZE, &changed);
@@ -540,10 +759,11 @@ serve(void)
 	pthread_create(&t, NULL, trial_watch, NULL);
 	say("ready: size %s, %s Hz", set[SIZE].value, set[HZ].value);
 	for (;;) {
-		char line[128];
+		char line[512];
 		const int c = accept(s, NULL, NULL);
 		if (c < 0)
 			continue;
+		(void)fcntl(c, F_SETFD, FD_CLOEXEC);		/* a job started now must not keep it open */
 		const struct timeval tv = { .tv_sec = 2 };
 		(void)setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		const int w = who(c);
@@ -556,7 +776,19 @@ serve(void)
 		}
 		line[n] = 0;
 		line[strcspn(line, "\n")] = 0;
-		if (w && line[0])
+		if (w && !strncmp(line, "app ", 4)) {
+			if (app_request(c, line + 4))
+				continue;
+		} else if (w && !strncmp(line, "update ", 7)) {
+			if (update_request(c, line + 7))
+				continue;
+		} else if (w && !strncmp(line, "tweaks ", 7)) {
+			if (tweaks_request(c, line + 7))
+				continue;
+		} else if (w && !strncmp(line, "clean ", 6)) {
+			if (clean_request(c, line + 6))
+				continue;
+		} else if (w && line[0])
 			request(c, line, w == 1);
 		close(c);
 	}

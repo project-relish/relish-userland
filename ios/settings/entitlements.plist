@@ -6,5 +6,6 @@
 	<key>application-identifier</key><string>org.relish.settings</string>
 	<key>com.apple.private.security.no-sandbox</key><true/>
 	<key>com.apple.springboard.opensensitiveurl</key><true/>
+	<key>com.apple.springboard.launchapplications</key><true/>
 </dict>
 </plist>
