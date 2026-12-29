@@ -67,6 +67,8 @@ while :; do
 		log "WindowServer picked mode $want: retiming"
 		"$DPAUX" retime $DOCK_ARGS > /var/local/dp/retime-last.log 2>&1
 		rc=$?
+		# dpaux gone half way: the kernel would hold the frames for ever, panel and monitor black
+		[ "$(sysctl -n kern.sweet_fb_dp_on 2>/dev/null)" = 1 ] || sysctl kern.sweet_fb_dp_on=0 >/dev/null 2>&1
 		if [ "$(sysctl -n kern.sweet_fb_dp_want 2>/dev/null)" != 0 ]; then
 			sysctl kern.sweet_fb_dp_want=0 >/dev/null 2>&1   # not reached: do not retry it every second
 			log "retime to $want did not take (dpaux rc $rc, see /var/local/dp/retime-last.log)"

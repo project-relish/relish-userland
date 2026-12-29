@@ -214,7 +214,9 @@ enum {
  * once: the virtual audio device refuses the codec ("could not get input device") when it takes fewer than the route has.
  * How many it takes is a custom property of the codec, a dictionary (MaxInputChannelCount).
  */
+#ifndef CODEC_CHANNELS                  /* the macOS build says 1 */
 #define CODEC_CHANNELS          4
+#endif
 #define CODEC_INFO              'MCCs'
 #define CODEC_INFO_COUNT        CFSTR("MaxInputChannelCount")
 #define MIC_LAYOUT              "/var/local/mic.layout"         /* "one": the microphone on the first channel only, not on all */

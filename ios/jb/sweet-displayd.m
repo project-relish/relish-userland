@@ -25,6 +25,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include "../wland/logcap.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -222,6 +223,7 @@ int main(int argc, char **argv)
 			printf("Low Power Mode %d (notify state %d, NSProcessInfo %d)\n", lp, fn, fi);
 			return 0;
 		}
+		log_cap();
 
 		pmem = open("/dev/pmem", O_RDWR);
 		if (pmem < 0) {

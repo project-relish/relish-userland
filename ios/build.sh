@@ -87,7 +87,7 @@ if [ -f bt/bluetoothd-ents.plist ]; then
 fi
 # Wi-Fi: ios-flame's wland (userland/wland/README.md): modem + WLFW + WCN3990 radio from userland over /dev/pmem
 (cd wland && $CC -Wno-unused-parameter -o ../out/wland wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c \
-	tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c dms.c gnss.c mdm.c -framework IOKit -framework CoreFoundation) && codesign -f -s - out/wland && echo out/wland
+	tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c dms.c gnss.c mdm.c gps5g.c -framework IOKit -framework CoreFoundation) && codesign -f -s - out/wland && echo out/wland
 # Audio from the Guacamole branch: ADSP/APR playback daemon, TFA9874 amp controller, and Hakios HAL plugin.
 # SweetCodec publishes the HAL mix through /var/local/pcm.ring; adspd feeds it to the ADSP ASM stream.
 build adspd adsp/adspd.c adsp/edge.c wland/smem.c wland/qmi.c wland/pmem.c -Iwland -Wno-unused-parameter

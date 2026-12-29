@@ -5,3 +5,4 @@ __pycache__/
 .DS_Store
 # what the build scripts make
 /ios/out/
+/macos/out/

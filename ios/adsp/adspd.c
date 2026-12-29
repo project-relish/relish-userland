@@ -39,6 +39,7 @@
 #include "dsplock.h"
 #include "smmulock.h"
 #include "bootprio.h"
+#include "logcap.h"
 #include "edge.h"
 #include "../audio/sweetpcm.h"
 #include "../wland/link.h"
@@ -3422,9 +3423,20 @@ static void *fifo_watch(void *arg)
 	return NULL;
 }
 
+/* the log started over: the line mic.h's slim_from_log looks for, again */
+static void log_again(void)
+{
+#ifndef SLPI
+	if (slim_node || slim_port)
+		printf("qrtr:   server service 0x301 (again: the log was full) at %u:%x\n", slim_node, slim_port);
+#endif
+}
+
 static int serve(void)
 {
 	signal(SIGPIPE, SIG_IGN);
+	log_cap_after = log_again;
+	log_cap();
 	/*
 	 * ADSPD_BOOT=SECS (the com.sweet.adspd job): the ADSP is not running yet in this boot, so the state an
 	 * adspd of the last boot saved is stale; wait SECS first (Wi-Fi comes up meanwhile: an ADSP started
@@ -3721,6 +3733,7 @@ int main(int argc, char **argv)
 			printf("daemon: /var/local/slpid.disable is there: not starting the sensor DSP\n");
 			return 0;
 		}
+		log_cap();
 		daemon_gate();
 		mag_load();
 		char list[128];
