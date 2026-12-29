@@ -26,6 +26,7 @@
 #include "link.h"
 #include "smmulock.h"
 #include "radio.h"
+#include "ht.h"
 
 #define LOG(fmt, ...)	printf("[%6llu] radio: " fmt "\n", (unsigned long long)link_ms(), ##__VA_ARGS__)
 #define MIN(a, b)	((a) < (b) ? (a) : (b))
@@ -225,7 +226,7 @@ void smmu_fault_dump(const char *why, uint32_t sid, unsigned n)
 #define ATTR_DIS_INTR	0x08
 #define RX_BUF_SIZE	2048
 #define RX_POST		32
-#define TX_SLOTS_MAX	64
+#define TX_SLOTS_MAX	256
 #define DESC		16		/* u64 addr, u16 nbytes, u16 flags, u32 toeplitz */
 
 struct ce_attr { uint16_t src_n, src_max, dst_n, flags; };
@@ -601,6 +602,7 @@ static void htc_rx(uint32_t c, const uint8_t *d, uint32_t len)
 #define CMD_START_SCAN		0x3001
 #define CMD_SCAN_CHAN_LIST	0x3003
 #define CMD_VDEV_CREATE		0x5001
+#define CMD_VDEV_DELETE		0x5002
 #define TAG_ARRAY_UINT32	0x10
 #define TAG_ARRAY_BYTE		0x11
 #define TAG_ARRAY_STRUCT	0x12
@@ -618,6 +620,7 @@ static void htc_rx(uint32_t c, const uint8_t *d, uint32_t len)
 #define TAG_SCAN_CHAN_LIST_CMD	0x4f
 #define TAG_CHANNEL		0x50
 #define TAG_VDEV_CREATE_CMD	0x56
+#define TAG_VDEV_DELETE_CMD	0x57
 #define TAG_PDEV_SET_REGDOMAIN	0x51	/* guacamole */
 #define TAG_VDEV_TXRX_STREAMS	0x19b	/* guacamole */
 #define TAG_PDEV_SET_PARAM	0x52	/* guacamole */
@@ -650,7 +653,8 @@ static uint64_t svc_ready_ms;		/* guacamole: SERVICE_READY seen, INIT waits for 
 static uint32_t wmi_eeprom_rd;		/* guacamole: hal_reg_capabilities.eeprom_rd (from the board file) */
 static uint64_t fwlog_until;		/* guacamole: print firmware log records until this link_ms() */
 static uint32_t fwlog_records, fwlog_shown;
-static uint8_t wmi_mac[6];
+static uint8_t wmi_mac[6], want_mac[6];	/* the phone's own; that of the next join */
+static int vdev_moving;			/* the station changes its address (vdev_move): no scan meanwhile */
 
 /* ath10k WMI_SERVICE_IS_ENABLED: 4 service bits per 32-bit word (sizeof(u32)) */
 static int wmi_svc(uint32_t bit)
@@ -874,9 +878,11 @@ static int w_set_param(uint32_t cmd, uint16_t tag, uint32_t id, uint32_t value)
 	return wmi_send(cmd, m, sizeof(m));
 }
 
+static uint64_t scan_ms;		/* link_ms() the last scan was asked for */
 static int scan_send_start(void)
 {
 	static uint8_t m[512];
+	scan_ms = link_ms();
 	uint8_t *p = m, *c;
 	memset(m, 0, sizeof(m));
 	c = put_tlv(p, TAG_START_SCAN_CMD, 100);
@@ -910,6 +916,37 @@ static int scan_send_start(void)
 	memset(c, 0xff, 6);
 	p = put_tlv(c + 8, TAG_ARRAY_BYTE, 0);
 	return wmi_send(CMD_START_SCAN, m, (uint32_t)(p - m));
+}
+
+/* our station in the firmware, vdev 0, with the address radio_mac */
+static int vdev_create(void)
+{
+	uint8_t *c;
+	/*
+	 * guacamole: with num_cfg_txrx_streams and one vdev_txrx_streams per band (2 GHz = 0,
+	 * 5 GHz = 1), as ath11k_wmi_vdev_create and qcacld send them: without them this firmware
+	 * answered every VDEV_START with status -1 and chain mask 0 (phone runs wifi2-wifi6).
+	 */
+	uint8_t v[4 + 28 + 4 + 2 * (4 + 12)] = { 0 };
+	c = put_tlv(v, TAG_VDEV_CREATE_CMD, 28);
+	c = put32(c, 0);				/* vdev 0 */
+	c = put32(c, 2);				/* station */
+	c = put32(c, 0);
+	memcpy(c, radio_mac, 6);
+	c = put32(c + 8, 2);				/* num_cfg_txrx_streams */
+	/*
+	 * guacamole: pdev_id (qcacld wmi_vdev_create_cmd_fixed_param). We leave the resource config's
+	 * use_pdev_id at 0, so the firmware reads it as a MAC id: MAC 0 (1 did not help in wifi11).
+	 */
+	c = put32(c, 0);
+	c = put_tlv(c, TAG_ARRAY_STRUCT, 2 * (4 + 12));
+	for (uint32_t band = 0; band < 2; band++) {
+		c = put_tlv(c, TAG_VDEV_TXRX_STREAMS, 12);
+		c = put32(c, band);
+		c = put32(c, 2);			/* tx streams: 2 rf chains */
+		c = put32(c, 2);			/* rx streams */
+	}
+	return wmi_send(CMD_VDEV_CREATE, v, sizeof(v));
 }
 
 static void scan_start(void)
@@ -967,31 +1004,7 @@ static void scan_start(void)
 	for (uint32_t i = 0; i < sizeof(pdev) / sizeof(pdev[0]); i++)
 		pe |= w_set_param(CMD_PDEV_SET_PARAM, TAG_PDEV_SET_PARAM, pdev[i][0], pdev[i][1]);
 	LOG("pdev: chain masks 0x3, pmf/dynamic bw/idle ps/arp ac/ani %s", pe ? "FAILED" : "sent");
-	/*
-	 * guacamole: with num_cfg_txrx_streams and one vdev_txrx_streams per band (2 GHz = 0,
-	 * 5 GHz = 1), as ath11k_wmi_vdev_create and qcacld send them: without them this firmware
-	 * answered every VDEV_START with status -1 and chain mask 0 (phone runs wifi2-wifi6).
-	 */
-	uint8_t v[4 + 28 + 4 + 2 * (4 + 12)] = { 0 };
-	c = put_tlv(v, TAG_VDEV_CREATE_CMD, 28);
-	c = put32(c, 0);				/* vdev 0 */
-	c = put32(c, 2);				/* station */
-	c = put32(c, 0);
-	memcpy(c, radio_mac, 6);
-	c = put32(c + 8, 2);				/* num_cfg_txrx_streams */
-	/*
-	 * guacamole: pdev_id (qcacld wmi_vdev_create_cmd_fixed_param). We leave the resource config's
-	 * use_pdev_id at 0, so the firmware reads it as a MAC id: MAC 0 (1 did not help in wifi11).
-	 */
-	c = put32(c, 0);
-	c = put_tlv(c, TAG_ARRAY_STRUCT, 2 * (4 + 12));
-	for (uint32_t band = 0; band < 2; band++) {
-		c = put_tlv(c, TAG_VDEV_TXRX_STREAMS, 12);
-		c = put32(c, band);
-		c = put32(c, 2);			/* tx streams: 2 rf chains */
-		c = put32(c, 2);			/* rx streams */
-	}
-	int b = wmi_send(CMD_VDEV_CREATE, v, sizeof(v));
+	int b = vdev_create();
 	/*
 	 * guacamole: what ath10k_add_interface and ath10k_mac_txpower_setup set next: the vdev's
 	 * spatial streams (VDEV_PARAM_NSS 0x22, from the 2-chain mask) and the tx power limits
@@ -1188,7 +1201,7 @@ void radio_summary(void)
 #define T2H_VERSION_CONF	0x00
 #define T2H_TX_COMPL_IND	0x07
 #define T2H_RX_IN_ORD_PADDR_IND	0x12
-#define HTT_RING_SIZE		256
+#define HTT_RING_SIZE		1024	/* 2026-12-28: 256 was 7 ms of 802.11ac */
 #define HTT_BUF_SIZE		2048
 #define HTT_MAX_PENDING_TX	(1024 + 32)
 #define HTT_EXT_DESC_SIZE	72
@@ -1318,6 +1331,7 @@ static void htt_rx(const uint8_t *p, uint32_t len)
 	if (type == T2H_RX_IN_ORD_PADDR_IND && len >= 8) {
 		uint16_t n;
 		memcpy(&n, p + 6, 2);
+		const int offload = p[1] & 0x20;		/* of another shape, not for us: only the buffers go back */
 		const uint8_t *d = p + 8;
 		for (uint32_t i = 0; i < n && 8 + (i + 1) * 12 <= len; i++, d += 12) {
 			uint64_t pa;
@@ -1328,7 +1342,7 @@ static void htt_rx(const uint8_t *p, uint32_t len)
 			htt_msdus++;
 			uint16_t mlen;
 			memcpy(&mlen, d + 8, 2);
-			if (mlen && mlen <= HTT_BUF_SIZE - 4 * OFF_MSDU_PAYLOAD) {
+			if (!offload && mlen && mlen <= HTT_BUF_SIZE - 4 * OFF_MSDU_PAYLOAD) {
 				mem_rd(pa + 4 * OFF_MSDU_PAYLOAD, frame, mlen);
 				sta_rx_native(frame, mlen);
 			}
@@ -1386,13 +1400,12 @@ static void htt_rx(const uint8_t *p, uint32_t len)
 #define FC_AUTH			0xb0
 #define FC_DEAUTH		0xc0
 /* HTT data TX (ath10k_htt_tx_64, native wifi) */
-#define TX_SLOTS		64
+#define TX_SLOTS		256
 #define TX_SLOT_SIZE		2048
 #define H2T_TX_FRM		1
 #define TXF0_MAC_HDR		0x01
 #define TXF0_NO_ENCRYPT		0x04
 #define TXF0_NATIVE		(1u << 5)
-#define TXF1_TID_NONQOS		(16u << 6)
 #define TXF1_POSTPONED		(1u << 11)
 #define PREFETCH_LEN		50
 
@@ -1411,8 +1424,65 @@ static int32_t s_start_status;
 static uint8_t s_assoc_req[512];
 static uint32_t s_assoc_req_len;
 static uint8_t s_rsn_ie[22];
+static struct ht_bss s_ap;				/* what the AP says of 802.11n and ac, and what we make of it */
+static struct ht_link s_link;
+static uint32_t s_uni_rx, s_uni_tx;			/* frames to us and from us since the join */
+static int s_flow_ok;					/* they pass both ways */
+static uint64_t s_flow_from;				/* link_ms() the wait for an answer began */
+static uint32_t s_ask[2];				/* after a broadcast DHCP answer: the router's and the server's address, as in the frames */
+static int s_dhcp_seen;					/* bit 0: an offer to us came by broadcast, bit 1: the lease */
+/* how much each AP has had: a step less after each failure, until wland starts again */
+static struct { uint8_t bssid[6]; int8_t most; uint64_t at; } s_steps[16];
+static int s_try = -1;		/* the simpler way this join tries now; remembered only if it works */
+static unsigned s_nsteps;
+
+static int ht_most(void)
+{
+	if (access("/var/local/wifi-legacy", F_OK) == 0)
+		return HT_LEGACY;			/* 802.11a and g only, as before 2026-12-28 */
+	if (s_try >= 0)
+		return s_try;
+	for (unsigned i = 0; i < s_nsteps && i < 16; i++)
+		if (!memcmp(s_steps[i].bssid, s_bssid, 6) && link_ms() - s_steps[i].at < 3600000)
+			return s_steps[i].most;
+	return HT_80;
+}
+
+/* it was not 802.11n or ac: tried again at the next join */
+static void ht_forget(void)
+{
+	for (unsigned i = 0; i < s_nsteps && i < 16; i++)
+		if (!memcmp(s_steps[i].bssid, s_bssid, 6)) {
+			s_steps[i] = s_steps[MIN(s_nsteps, 16u) - 1];
+			s_nsteps = MIN(s_nsteps, 16u) - 1;
+			return;
+		}
+}
+
+static void ht_step(int most)
+{
+	unsigned i = 0;
+	while (i < s_nsteps && i < 16 && memcmp(s_steps[i].bssid, s_bssid, 6))
+		i++;
+	if (i == s_nsteps || i == 16)
+		i = s_nsteps++ % 16;
+	memcpy(s_steps[i].bssid, s_bssid, 6);
+	s_steps[i].most = (int8_t)most;
+	s_steps[i].at = link_ms();
+	LOG("802.11n/ac: not like that with this AP: next time %s", most == HT_40 ? "40 MHz" : most == HT_20 ? "20 MHz" : "802.11a/g");
+}
+
+/* for the kernel (Settings): 0 a/g, 1 n, 2 ac; MHz */
+void radio_phy(uint8_t *phy, uint8_t *mhz)
+{
+	*phy = s_link.mode == HT_LEGACY ? 0 : s_link.vht ? 2 : 1;
+	*mhz = s_link.mode == HT_80 ? 80 : s_link.mode == HT_40 ? 40 : 20;
+}
 static uint8_t s_ptk[48], s_anonce[32], s_snonce[32], s_group_cipher;
-static uint64_t s_replay, s_mgmt_pa, tx_pool_pa, tx_busy;
+static uint64_t s_replay, s_mgmt_pa, tx_pool_pa;
+static uint8_t tx_busy[TX_SLOTS];
+static uint32_t tx_inflight, tx_next;
+static uint64_t tx_moved;		/* link_ms() of the last completion, or of the first frame after none was out */
 static uint32_t tx_sent, tx_done, tx_fail, rx_up;
 
 void (*radio_rx_hook)(const uint8_t *frame, uint32_t len);
@@ -1420,13 +1490,13 @@ void (*radio_link_hook)(int up);
 
 static uint8_t *put_mac(uint8_t *p, const uint8_t *mac) { memset(p, 0, 8); memcpy(p, mac, 6); return p + 8; }
 
-static uint8_t *w_channel(uint8_t *p, uint32_t freq)
+static uint8_t *w_channel(uint8_t *p, uint32_t freq, uint32_t center, uint32_t phymode)
 {
 	uint8_t *c = put_tlv(p, TAG_CHANNEL, 24);
 	c = put32(c, freq);
-	c = put32(c, freq);
+	c = put32(c, center);
 	c = put32(c, 0);
-	c = put32(c, freq < 4000 ? 1 : 0);
+	c = put32(c, phymode);
 	c = put32(c, (40u << 8) | (40u << 16));
 	return put32(c, 40u << 8);
 }
@@ -1494,7 +1564,20 @@ static int crypto_selftest(void)
 
 /* ---- HTT data TX */
 
-static int htt_tx_frame(const uint8_t *f, uint32_t len, int clear)
+/* room for another frame; the kernel keeps the rest meanwhile (bridge.c) */
+int radio_tx_room(void)
+{
+	if (tx_inflight >= TX_SLOTS && link_ms() - tx_moved > 5000) {
+		LOG("htt tx: %u frames never completed: their places are free again", tx_inflight);
+		memset(tx_busy, 0, sizeof(tx_busy));
+		tx_inflight = 0;
+	}
+	return tx_inflight < TX_SLOTS && ((ce[4].src_wr - rd32(rri_pa + 16)) & (ce[4].src_n - 1)) < TX_SLOTS_MAX - 8;
+}
+
+/* TID: 0-7 (with QoS: these go out together, as A-MPDUs) or TID_NONQOS */
+#define TID_NONQOS		16u
+static int htt_tx_frame(const uint8_t *f, uint32_t len, int clear, uint32_t tid)
 {
 	uint8_t m[20 + 52] = { 0 }, ext[HTT_EXT_DESC_SIZE] = { 0 }, *p = m;
 	uint32_t id, pf = (MIN(len, (uint32_t)PREFETCH_LEN) + 3) & ~3u;
@@ -1502,10 +1585,10 @@ static int htt_tx_frame(const uint8_t *f, uint32_t len, int clear)
 		tx_pool_pa = pool_alloc(TX_SLOTS * TX_SLOT_SIZE);
 	if (!tx_pool_pa || !htt_bank_pa || htt_state != 2 || len > TX_SLOT_SIZE)
 		return -1;
-	for (id = 0; id < TX_SLOTS && (tx_busy & (1ull << id)); id++)
-		;
-	if (id == TX_SLOTS)
+	if (tx_inflight >= TX_SLOTS)
 		return -1;
+	for (id = tx_next; tx_busy[id]; id = (id + 1) % TX_SLOTS)
+		;
 	uint64_t pa = tx_pool_pa + (uint64_t)id * TX_SLOT_SIZE;
 	mem_wr(pa, f, len);
 	uint32_t lo = (uint32_t)pa;			/* frags[0] at +24: paddr_lo, paddr_hi16, len16 */
@@ -1516,7 +1599,7 @@ static int htt_tx_frame(const uint8_t *f, uint32_t len, int clear)
 	mem_wr(htt_bank_pa + (uint64_t)id * HTT_EXT_DESC_SIZE, ext, sizeof(ext));
 	*p++ = H2T_TX_FRM;
 	*p++ = (uint8_t)(TXF0_MAC_HDR | TXF0_NATIVE | (clear ? TXF0_NO_ENCRYPT : 0));
-	p = put16(p, (uint16_t)(TXF1_TID_NONQOS | TXF1_POSTPONED));	/* vdev 0 */
+	p = put16(p, (uint16_t)(tid << 6 | TXF1_POSTPONED));	/* vdev 0 */
 	p = put16(p, (uint16_t)len);
 	p = put16(p, (uint16_t)id);
 	p = put64(p, htt_bank_pa + (uint64_t)id * HTT_EXT_DESC_SIZE);
@@ -1524,7 +1607,10 @@ static int htt_tx_frame(const uint8_t *f, uint32_t len, int clear)
 	memcpy(p, f, MIN(len, pf));
 	if (htt_send(m, 20 + pf))
 		return -1;
-	tx_busy |= 1ull << id;
+	tx_busy[id] = 1;
+	if (tx_inflight++ == 0)
+		tx_moved = link_ms();
+	tx_next = (id + 1) % TX_SLOTS;
 	tx_sent++;
 	return 0;
 }
@@ -1535,9 +1621,12 @@ static void htt_tx_compl(const uint8_t *p, uint32_t len)
 	for (uint32_t i = 0; i < n && 4 + 2 * (i + 1) <= len; i++) {
 		uint16_t id;
 		memcpy(&id, p + 4 + 2 * i, 2);
-		if (id < TX_SLOTS)
-			tx_busy &= ~(1ull << id);
+		if (id < TX_SLOTS && tx_busy[id]) {
+			tx_busy[id] = 0;
+			tx_inflight--;
+		}
 	}
+	tx_moved = link_ms();
 	tx_done += n;
 	if (st != 0 && (tx_fail += n) <= 8)
 		LOG("htt tx: %u frame(s) status %u", n, st);
@@ -1558,7 +1647,7 @@ static int w_vdev_start(uint32_t freq, uint32_t bcn, uint32_t dtim)
 	put32(p, s_ssid_len);
 	memcpy(p + 4, s_ssid, s_ssid_len);
 	p += 36 + 16;					/* ssid, tx rate/power, noa, hw ack */
-	p = w_channel(p, freq);
+	p = w_channel(p, freq, s_link.center, s_link.phymode);
 	p = put_tlv(p, TAG_ARRAY_STRUCT, 0);
 	LOG("join: vdev start; firmware log so far: %u records", fwlog_records);
 	fwlog_until = link_ms() + 10000;	/* the firmware flushes its log buffer when full */
@@ -1674,39 +1763,72 @@ static uint32_t w_ap_rates(uint8_t *out)
 	for (int k = 0; k < 2; k++) {
 		const uint8_t *ie = find_ie(s_body, s_body_len, ids[k]);
 		for (uint32_t i = 0; ie && i < ie[1] && n < 16; i++)
-			out[n++] = ie[2 + i];
+			if ((ie[2 + i] & 0x7f) <= 108)		/* 54 Mbit/s; above it are marks ("only with 802.11n": 127), no rates */
+				out[n++] = ie[2 + i];
 	}
 	return n;
 }
 
 static int w_peer_assoc(uint32_t caps)
 {
-	uint8_t m[4 + 76 + 4 + 16 + 4 + 4 + 16] = { 0 }, *p, *r, rates[16];
+	uint8_t m[4 + 76 + 4 + 16 + 4 + 16 + 4 + 16] = { 0 }, *p, *r, rates[16];
 	uint32_t n = w_ap_rates(rates), rl = (MIN(n, 16u) + 3) & ~3u;
+	struct ht_peer h;
+	ht_peer(&s_ap, &s_link, &h);
 	p = put_tlv(m, TAG_PEER_ASSOC, 76);
 	p = put_mac(p, s_bssid);
 	p = put32(p, 0);
 	p = put32(p, 1);				/* new assoc */
 	p = put32(p, s_aid);
-	p = put32(p, PEER_FLAG_AUTH | (s_rsn ? PEER_FLAG_NEED_PTK_4WAY : 0));
+	p = put32(p, PEER_FLAG_AUTH | (s_rsn ? PEER_FLAG_NEED_PTK_4WAY : 0) | h.flags);
 	p = put32(p, caps);
 	p = put32(p, 1);				/* listen interval */
-	p += 4 * 4;					/* ht caps, max mpdu, density, rate caps */
-	p = put32(p, 1);				/* nss */
-	p = put32(p, 0);				/* vht caps */
-	p = put32(p, s_freq < 4000 ? 1 : 0);		/* phy mode: 11g / 11a */
+	p = put32(p, h.ht_caps);
+	p = put32(p, h.max_mpdu);
+	p = put32(p, h.density);
+	p = put32(p, h.rate_caps);
+	p = put32(p, h.nss);
+	p = put32(p, h.vht_caps);
+	p = put32(p, h.phymode);
 	p += 8;
 	p = put32(p, MIN(n, 16u));
-	p = put32(p, 0);
+	p = put32(p, h.nht);
 	r = put_tlv(p, TAG_ARRAY_BYTE, rl);
 	for (uint32_t i = 0; i < n && i < 16; i++) {
 		uint8_t v = rates[i] & 0x7f;
 		r[i] = (v == 2 || v == 4 || v == 11 || v == 22) ? (uint8_t)(v | 0x80) : v;
 	}
 	p = r + rl;
-	p = put_tlv(p, TAG_ARRAY_BYTE, 0);
-	put_tlv(p, TAG_VHT_RATE_SET, 16);
-	return wmi_send(CMD_PEER_ASSOC, m, 4 + 76 + 4 + rl + 4 + 4 + 16);
+	const uint32_t hl = (h.nht + 3) & ~3u;
+	p = put_tlv(p, TAG_ARRAY_BYTE, hl);
+	memcpy(p, h.ht, h.nht);
+	p = put_tlv(p + hl, TAG_VHT_RATE_SET, 16);
+	for (int i = 0; i < 4; i++)
+		p = put32(p, h.vht[i]);
+	LOG("join: 802.11%s, %d MHz, %u stream%s, %u Mbit/s at most", s_link.vht ? "ac" : s_link.mode ? "n" : s_freq < 4000 ? "g" : "a",
+	    s_link.mode == HT_80 ? 80 : s_link.mode == HT_40 ? 40 : 20, h.nss, h.nss > 1 ? "s" : "", ht_mbit(&s_link, &h));
+	return wmi_send(CMD_PEER_ASSOC, m, (uint32_t)(p - m));
+}
+
+/* the access categories as the AP has them (ath10k_wmi_tlv_op_gen_vdev_wmm_conf: best effort, background, video, voice) */
+#define CMD_VDEV_SET_WMM	0x500d
+#define TAG_VDEV_SET_WMM	0xc7
+static int w_wmm(void)
+{
+	uint8_t m[4 + 4 + 4 * 28] = { 0 }, *p = put_tlv(m, TAG_VDEV_SET_WMM, 4 + 4 * 28);
+	p = put32(p, 0);
+	for (int i = 0; i < 4; i++) {
+		static const uint8_t usual[4][4] = { { 3, 0xa4, 0, 0 }, { 7, 0xa4, 0, 0 }, { 2, 0x43, 94, 0 }, { 2, 0x32, 47, 0 } };
+		const uint8_t *a = s_ap.ac[i][0] || s_ap.ac[i][1] ? s_ap.ac[i] : usual[i];
+		p = put32(p, 0);
+		p = put32(p, (1u << (a[1] & 15)) - 1);
+		p = put32(p, (1u << (a[1] >> 4)) - 1);
+		p = put32(p, a[0] & 15);
+		p = put32(p, 32u * (uint32_t)(a[2] | a[3] << 8));
+		p = put32(p, a[0] >> 4 & 1);
+		p = put32(p, 0);
+	}
+	return wmi_send(CMD_VDEV_SET_WMM, m, sizeof(m));
 }
 
 static int w_install_key(int group, uint32_t idx, uint32_t cipher, const uint8_t *key, uint32_t klen)
@@ -1776,6 +1898,7 @@ static void w_build_assoc_req(void)
 		memcpy(p, s_rsn_ie, sizeof(s_rsn_ie));
 		p += sizeof(s_rsn_ie);
 	}
+	p += ht_elements(&s_link, p);
 	s_assoc_req_len = (uint32_t)(p - f);
 }
 
@@ -1797,7 +1920,8 @@ static int w_tx_ether(const uint8_t *e, uint32_t len, int clear)
 	memcpy(f + 24, snap, 6);
 	memcpy(f + 30, e + 12, 2);			/* ethertype */
 	memcpy(f + 32, e + 14, len - 14);
-	return htt_tx_frame(f, len - 14 + 32, clear);
+	const int eapol = e[12] == 0x88 && e[13] == 0x8e;
+	return htt_tx_frame(f, len - 14 + 32, clear, s_link.mode != HT_LEGACY && !eapol ? 0 : TID_NONQOS);
 }
 
 /* 2026-11-30 (hotdogg: link up, frames both ways, but iOS has no connectivity a minute in): what the frames are,
@@ -1858,6 +1982,63 @@ static void traffic_line(const char *dir, struct traffic *t)
 	memset(t, 0, sizeof(*t));
 }
 
+/*
+ * 2026-12-28: is anything answered on this link? (sta_poll: if not, it is tried without 802.11n/ac.) A frame to our own address says yes. Broadcasts of
+ * others say nothing: an AP sends them at the old rates, they arrive on a link that is otherwise broken. But some DHCP servers answer by broadcast only,
+ * and that took a good link down after 8 s. Such an answer to our own request (our address in it) shows that what we send arrives; what is
+ * sent to us at the new rates is still to be shown. So the wait starts over, once for the offer and once for the lease, and from the lease on only
+ * frames count that somebody has to answer to us alone: those to one station, and ARP requests for the router or the DHCP server.
+ */
+static void flow_dhcp(const uint8_t *e, uint32_t len)
+{
+	if (len < 14 + 20 + 8 + 240 || !(e[0] & 1) || e[12] != 0x08 || e[13] != 0x00 || e[14 + 9] != 17)
+		return;
+	const uint32_t u = 14 + (e[14] & 0xf) * 4;
+	if (len < u + 8 + 240 || e[u] != 0 || e[u + 1] != 67 || e[u + 2] != 0 || e[u + 3] != 68)
+		return;
+	const uint8_t *b = e + u + 8;
+	const uint32_t n = len - u - 8;
+	if (b[0] != 2 || memcmp(b + 28, radio_mac, 6) || memcmp(b + 236, "\x63\x82\x53\x63", 4))
+		return;
+	uint32_t ask[2] = { 0, 0 };
+	int type = 0;
+	for (uint32_t i = 240; i < n && b[i] != 255;) {
+		if (b[i] == 0) {
+			i++;
+			continue;
+		}
+		if (i + 2 > n || i + 2 + b[i + 1] > n)
+			break;
+		if (b[i] == 53 && b[i + 1] >= 1)
+			type = b[i + 2];
+		if ((b[i] == 3 || b[i] == 54) && b[i + 1] >= 4)
+			memcpy(&ask[b[i] == 54], b + i + 2, 4);
+		i += 2 + b[i + 1];
+	}
+	const int bit = type == 2 ? 1 : type == 5 ? 2 : 0;
+	if (!bit || (s_dhcp_seen & bit))
+		return;
+	s_dhcp_seen |= bit;
+	if (bit == 2)
+		memcpy(s_ask, ask, sizeof(s_ask));
+	s_uni_tx = 0;
+	s_flow_from = link_ms();
+}
+
+/* a frame of ours that somebody should answer */
+static int flow_asks(const uint8_t *e, uint32_t len)
+{
+	if (!(s_dhcp_seen & 2))
+		return 1;
+	if (!(e[0] & 1))
+		return 1;
+	uint32_t to;
+	if (len < 42 || e[12] != 0x08 || e[13] != 0x06 || e[21] != 1)
+		return 0;
+	memcpy(&to, e + 38, 4);
+	return to != 0 && (to == s_ask[0] || to == s_ask[1]);
+}
+
 /* 2026-11-29 (hotdogg DHCP): one line per DHCP frame each way: message type (option 53), xid, ports, result */
 static void dhcp_trace(const char *dir, const uint8_t *e, uint32_t len, int rc)
 {
@@ -1888,8 +2069,10 @@ int radio_tx_ether(const uint8_t *e, uint32_t len)
 {
 	int rc = s_state == S_UP ? w_tx_ether(e, len, 0) : -1;
 	dhcp_trace("tx", e, len, rc);
-	if (rc >= 0)
+	if (rc >= 0) {
+		s_uni_tx += (uint32_t)flow_asks(e, len);
 		traffic_count(&tr_tx, e, len);
+	}
 	return rc;
 }
 
@@ -1972,13 +2155,27 @@ static void wifi_event(const char *what, int reason, const char *detail)
 	if (detail && *detail)
 		fprintf(f, "  %s", detail);
 	if (s_up_ms && strcmp(what, "joined") != 0)
-		fprintf(f, "  up %u s", (link_ms() - s_up_ms) / 1000);
-	fprintf(f, "  join rssi %d dBm  %s\n", s_join_rssi, s_freq < 4000 ? "2.4 GHz" : "5 GHz");
+		fprintf(f, "  up %u s", (unsigned)((link_ms() - s_up_ms) / 1000));
+	fprintf(f, "  join rssi %d dBm  %s  802.11%s %d MHz\n", s_join_rssi, s_freq < 4000 ? "2.4 GHz" : "5 GHz",
+		s_link.vht ? "ac" : s_link.mode ? "n" : s_freq < 4000 ? "g" : "a", s_link.mode == HT_80 ? 80 : s_link.mode == HT_40 ? 40 : 20);
 	fclose(f);
 }
 
 static void w_join_end(int result)
 {
+	/* 802.11n or ac may be what the AP or the firmware does not like (not when nothing was heard): once more, simpler. A wrong passphrase
+	 * looks the same as handshake messages that do not get through, so it too is only believed without 802.11n/ac */
+	if (result && result != ENOENT && s_link.mode != HT_LEGACY && s_state != S_IDLE) {
+		LOG("join: failed (%s) in state %u with 802.11%s", strerror(result), s_state, s_link.vht ? "ac" : "n");
+		s_try = s_state == S_START ? s_link.mode - 1 : HT_LEGACY;
+		w_teardown();
+		s_link.mode = HT_LEGACY;
+		s_join_asked = 1;
+		return;
+	}
+	if (!result && s_try >= 0 && s_state != S_UP)
+		ht_step(s_try);
+	s_try = -1;
 	if (result) {
 		LOG("join: failed (%s) in state %u", strerror(result), s_state);
 		if (result != ECONNREFUSED && result != EAUTH) {	/* those two are logged with the AP's reason */
@@ -1991,6 +2188,7 @@ static void w_join_end(int result)
 		s_state = S_UP;
 		LOG("*** joined '%.*s' ***", (int)s_ssid_len, s_ssid);
 		s_up_ms = link_ms();
+		s_flow_from = link_ms();
 		wifi_event(s_rejoin ? "auto-rejoined" : "joined", -1, NULL);
 		if (s_rejoin)
 			LOG("join: auto-rejoin worked (try %d)", s_rejoin_tries);
@@ -2049,9 +2247,73 @@ static void rejoin_poll(uint64_t now)
 	s_join_asked = 1;
 }
 
+static int self_peer;			/* the peer with our own address exists (w_join_begin) */
+static int s_scanned_for;		/* the join asked for has had a scan of its own */
+
+void radio_set_address(const uint8_t *address)
+{
+	memcpy(want_mac, address ? address : wmi_mac, 6);
+}
+
+int radio_address_kept(void)
+{
+	return !memcmp(radio_mac, want_mac, 6);
+}
+
+/*
+ * 2026-12-28: iOS's private Wi-Fi address. The firmware's station has its address from its making, so another address is another station: the old
+ * link, our own peer and the vdev go, one after the other (the firmware takes them in order; the pauses are for its peer's unmapping, which ath10k
+ * waits for before the vdev's end), and the vdev is made again. From sta_poll while no scan runs; 1 while it goes on (about 0.25 s).
+ */
+static int vdev_move(uint64_t now)
+{
+	static uint64_t next;
+	if (!vdev_moving && !memcmp(radio_mac, want_mac, 6))
+		return 0;
+	if (vdev_moving && now < next)
+		return 1;
+	switch (vdev_moving++) {
+	case 0:
+		w_teardown();
+		next = now + 60;
+		return 1;
+	case 1:
+		if (self_peer) {
+			uint8_t m[4 + 12] = { 0 }, *p = put_tlv(m, TAG_PEER_DELETE, 12);
+			p = put32(p, 0);
+			put_mac(p, radio_mac);
+			if (wmi_send(CMD_PEER_DELETE, m, sizeof(m)))
+				LOG("address: our peer's end FAILED");
+			self_peer = 0;
+		}
+		next = now + 60;
+		return 1;
+	case 2:
+		if (w_vdev_simple(CMD_VDEV_DELETE, TAG_VDEV_DELETE_CMD))
+			LOG("address: the vdev's end FAILED");
+		next = now + 100;
+		return 1;
+	default:
+		break;
+	}
+	vdev_moving = 0;
+	memcpy(radio_mac, want_mac, 6);
+	int e = vdev_create();
+	e |= w_set_param(CMD_VDEV_SET_PARAM, TAG_VDEV_SET_PARAM, 0x22, 2);
+	LOG("address: the station has %s address now%s", memcmp(radio_mac, wmi_mac, 6) ? "a private" : "the phone's own", e ? ": FAILED" : "");
+	return 0;
+}
+
+/* how good an AP is: its signal, and 5 GHz before 2.4 while it is strong enough for its fast rates (2026-12-28: beside a router with both, 2.4 GHz
+ * was 5 dB stronger and taken: 144 Mbit/s instead of 866) */
+static int ap_worth(const struct bss *b)
+{
+	return b->rssi + (b->freq > 4000 && b->rssi >= -70 ? 40 : 0);
+}
+
 static void w_join_begin(void)
 {
-	/* the AP: the strongest one with that name heard in the last minute; else the one heard most recently.
+	/* the AP: the best one (ap_worth) with that name heard in the last minute; else the one heard most recently.
 	 * 2026-11-30 (watch2): by signal alone, an AP left behind kept its old -57 dBm and the rejoin tried it 15 times. */
 	int best = -1;
 	uint64_t now = link_ms();
@@ -2061,8 +2323,17 @@ static void w_join_begin(void)
 		int fresh_i = now - bss[i].last_ms < 60000;
 		int fresh_b = best >= 0 && now - bss[best].last_ms < 60000;
 		if (best < 0 || (fresh_i && !fresh_b) ||
-		    (fresh_i == fresh_b && (fresh_i ? bss[i].rssi > bss[best].rssi : bss[i].last_ms > bss[best].last_ms)))
+		    (fresh_i == fresh_b && (fresh_i ? ap_worth(&bss[i]) > ap_worth(&bss[best]) : bss[i].last_ms > bss[best].last_ms)))
 			best = (int)i;
+	}
+	if (best < 0 && !s_scanned_for) {
+		/* 2026-12-28: a network that has just been switched on (a CarPlay screen, a hotspot) is in no scan yet: one more, then the join */
+		s_scanned_for = 1;
+		LOG("join: not heard yet: scanning once more");
+		if ((scanning = !scan_send_start())) {
+			s_join_asked = 1;
+			return;
+		}
 	}
 	if (best < 0) {
 		LOG("join: '%.*s' not heard", (int)s_ssid_len, s_ssid);
@@ -2088,6 +2359,11 @@ static void w_join_begin(void)
 	const uint8_t *tim = find_ie(s_body, s_body_len, 5);
 	if (tim && tim[1] >= 2 && tim[3])
 		dtim = tim[3];
+	ht_parse(s_body, s_body_len, &s_ap);
+	ht_choose(&s_ap, s_freq, ht_most(), &s_link);
+	s_uni_rx = s_uni_tx = 0;
+	s_flow_ok = 0;
+	s_dhcp_seen = 0;
 	s_msg1s = 0;
 	s_start_resp = 0;
 	LOG("join: '%.*s' %02x:%02x:%02x:**:**:** %u MHz %d dBm %s", (int)s_ssid_len, s_ssid, s_bssid[0], s_bssid[1],
@@ -2098,15 +2374,13 @@ static void w_join_begin(void)
 	 * started (wma_vdev_self_peer_create, mlme_vdev_uses_self_peer: STA); ath10k does not. wifi22/23:
 	 * this firmware turns VDEV_START down straight after receiving it, with no vdev module record.
 	 */
-	static int self_peer;
 	if (!self_peer) {
 		uint8_t m[4 + 16] = { 0 }, *p = put_tlv(m, TAG_PEER_CREATE, 16);
 		p = put32(p, 0);
 		p = put_mac(p, radio_mac);
 		put32(p, 0);				/* WMI_PEER_TYPE_DEFAULT */
 		self_peer = 1;
-		LOG("join: self peer %02x:%02x:%02x:%02x:%02x:%02x %s", radio_mac[0], radio_mac[1], radio_mac[2],
-		    radio_mac[3], radio_mac[4], radio_mac[5], wmi_send(CMD_PEER_CREATE, m, sizeof(m)) ? "FAILED" : "created");
+		LOG("join: self peer %02x:%02x:%02x:**:**:** %s", radio_mac[0], radio_mac[1], radio_mac[2], wmi_send(CMD_PEER_CREATE, m, sizeof(m)) ? "FAILED" : "created");
 	}
 	/*
 	 * guacamole: the AP's peer before VDEV_START. This firmware's VDEV_START handler (wlanmdsp.mbn
@@ -2150,7 +2424,21 @@ static void sta_mgmt_rx(const uint8_t *f, uint32_t len)
 			w_join_end(ECONNREFUSED);
 			return;
 		}
+		if (s_link.mode != HT_LEGACY) {		/* the answer has the last word; the channel stays as it was started */
+			struct ht_bss a;
+			struct ht_link l;
+			ht_parse(f + 30, len - 30, &a);
+			if (!a.wmm) {
+				a.wmm = s_ap.wmm;
+				memcpy(a.ac, s_ap.ac, sizeof(a.ac));
+			}
+			ht_choose(&a, s_freq, s_link.mode, &l);
+			s_ap = a;
+			s_link = l;
+		}
 		w_peer_assoc((uint32_t)(f[24] | f[25] << 8));
+		if (s_link.mode != HT_LEGACY && w_wmm())
+			LOG("join: WMM parameters FAILED");
 		uint8_t m[20], *p = put_tlv(m, TAG_VDEV_UP, 16);
 		p = put32(p, 0);
 		p = put32(p, s_aid);
@@ -2274,7 +2562,7 @@ static void w_eapol_rx(const uint8_t *e, size_t elen)
 	int pairwise = info & 0x0008, ack = info & 0x0080, has_mic = info & 0x0100, install = info & 0x0040;
 	if (pairwise && ack && !has_mic) {
 		/* message 1: ANonce -> PTK, answer with message 2 */
-		if (++s_msg1s > 3) {
+		if (++s_msg1s > 3 && s_state == S_4WAY) {
 			LOG("wpa: the AP keeps sending message 1: wrong passphrase");
 			w_join_end(EAUTH);
 			return;
@@ -2384,6 +2672,9 @@ static void sta_rx_native(const uint8_t *f, uint32_t len)
 	if (len < 24 + 8 || (f[0] & 0x0c) != 0x08)
 		return;					/* data frames only */
 	uint32_t hl = ((f[1] & 3) == 3) ? 30 : 24;
+	/* native wifi decap leaves no QoS control (ath10k_htt_rx_h_undecap_nwifi); should this firmware leave it, or pad to 4, the LLC header is further on */
+	for (uint32_t k = 0; k < 2 && len >= hl + 8 && (f[hl] != 0xaa || f[hl + 1] != 0xaa || f[hl + 2] != 0x03); k++)
+		hl += 2;
 	const uint8_t *da = f + 4, *sa = (f[1] & 2) ? f + 16 : f + 10;	/* from DS: addr3 is the source */
 	const uint8_t *llc = f + hl;
 	if (len < hl + 8 || llc[0] != 0xaa || llc[1] != 0xaa || llc[2] != 0x03)
@@ -2399,7 +2690,11 @@ static void sta_rx_native(const uint8_t *f, uint32_t len)
 		w_eapol_rx(e, 14 + plen);
 		return;
 	}
+	if (!(e[0] & 1))
+		s_uni_rx++;
 	dhcp_trace("rx", e, 14 + plen, 0);
+	if (s_state == S_UP && !s_flow_ok)
+		flow_dhcp(e, 14 + plen);
 	if (s_state == S_UP && radio_rx_hook) {
 		rx_up++;
 		traffic_count(&tr_rx, e, 14 + plen);
@@ -2414,10 +2709,26 @@ static void sta_poll(void)
 	if (s_state == S_UP && !s_join_asked)
 		ps_poll(now);
 	if (s_join_asked && !scanning && scan_started) {
+		if (vdev_move(now))
+			return;
 		s_join_asked = 0;
 		w_teardown();
 		w_join_begin();
 		return;
+	}
+	if (s_state == S_UP && !s_flow_ok && !s_join_asked) {
+		/* nothing comes back although we ask (DHCP, ARP): joined, but not in a way that works */
+		if (s_uni_rx)
+			s_flow_ok = 1;
+		else if (now - s_flow_from > 8000 && s_uni_tx >= 4) {
+			if (s_link.mode != HT_LEGACY) {
+				ht_step(HT_LEGACY);
+				w_link_lost("no answer with 802.11n/ac");
+				return;
+			}
+			s_flow_ok = 1;			/* nor without: a network where nobody answers */
+			ht_forget();
+		}
 	}
 	if (s_state == S_START) {
 		if (s_start_resp) {
@@ -2450,6 +2761,17 @@ static void sta_poll(void)
 	}
 }
 
+/* no auto-rejoin any more; the link it kept up for iOS meanwhile is down, and iOS is told (or it would take the old network for joined if the next join fails) */
+static void rejoin_stop(void)
+{
+	s_rejoin = 0;
+	if (s_quiet_down && s_state != S_UP) {
+		s_quiet_down = 0;
+		w_link(0);
+	}
+	s_quiet_down = 0;
+}
+
 /*
  * Join SSID with a passphrase (8-63 characters), 64 hex digits (the PMK itself) or "" (open).
  * Starts once the radio has scanned; radio_link_hook says when the link is up.
@@ -2480,8 +2802,9 @@ int radio_join(const char *ssid, const char *pass)
 	memcpy(s_ssid, ssid, sl);
 	s_ssid_len = (uint8_t)sl;
 	s_pmk_ok = 1;
-	s_rejoin = 0;			/* a join asked for replaces an auto-rejoin */
-	s_quiet_down = 0;
+	rejoin_stop();			/* a join asked for replaces an auto-rejoin */
+	s_scanned_for = 0;
+	s_try = -1;
 	s_result = -1;
 	s_join_asked = 1;
 	return 0;
@@ -2541,8 +2864,10 @@ static void wmi_rx(const uint8_t *d, uint32_t len)
 	switch (id) {
 	case WMI_EV_SERVICE_AVAILABLE: {
 		uint16_t tag;
+		if (len < 12 + sizeof(wmi_svc_ext))
+			break;
 		memcpy(&tag, d + 6, 2);
-		if (len >= 12 + sizeof(wmi_svc_ext) && tag == TAG_SERVICE_AVAILABLE)
+		if (tag == TAG_SERVICE_AVAILABLE)
 			memcpy(wmi_svc_ext, d + 12, sizeof(wmi_svc_ext));
 		break;
 	}
@@ -2568,12 +2893,12 @@ static void wmi_rx(const uint8_t *d, uint32_t len)
 			if (tag == TAG_READY_EVENT && l >= 24 + 8 + 4) {
 				memcpy(wmi_mac, d + o + 4 + 24, 6);
 				memcpy(radio_mac, wmi_mac, 6);
+				memcpy(want_mac, wmi_mac, 6);
 				wmi_ready = 1;
 			}
 			o += 4 + l;
 		}
-		LOG("*** WMI READY (fw MAC %02x:%02x:%02x:%02x:%02x:%02x) ***", wmi_mac[0], wmi_mac[1], wmi_mac[2],
-		    wmi_mac[3], wmi_mac[4], wmi_mac[5]);
+		LOG("*** WMI READY (fw MAC %02x:%02x:%02x:**:**:**) ***", wmi_mac[0], wmi_mac[1], wmi_mac[2]);
 		if (wmi_ready) {
 			/*
 			 * guacamole: this firmware's SERVICE_READY_EXT lists two hardware modes (0 single
@@ -2649,7 +2974,7 @@ static void wmi_rx(const uint8_t *d, uint32_t len)
 		 */
 		static struct { uint32_t ts, h, w[8]; } ring[80];
 		static unsigned ring_n, diag_trig, diag_after, vdev_trig_open;
-		if (id == 0x1d011 && diag_trig < 3) {
+		if (id == 0x1d011 && len >= 8 && diag_trig < 3) {
 			const uint8_t *b = d + 8;
 			uint32_t n = len - 8, o = 0;
 			while (o + 4 <= n && memcmp(b + o, "\0\0\0\7", 4))
@@ -2750,7 +3075,13 @@ void radio_poll(void)
 		LOG("ce: no HTC READY in 5 s; rri ce1 %08x ce2 %08x, ce2 DRRI %u DR_WR %u, rx %u/%u",
 		    rri[1], rri[2], ce_rd(2, CUR_DRRI), ce_rd(2, DR_WR_IDX), ce[1].rx, ce[2].rx);
 	}
-	if (scan_started && !scanning && next_scan_ms && now >= next_scan_ms) {
+	if (scanning && now - scan_ms > 40000) {	/* the firmware ends one after 20 s itself; its word got lost: joins wait for it */
+		LOG("scan: no end in 40 s: taken as done");
+		scanning = 0;
+		scans++;
+		next_scan_ms = scans < 3 ? now + 10000 : 0;
+	}
+	if (scan_started && !scanning && !vdev_moving && next_scan_ms && now >= next_scan_ms) {
 		next_scan_ms = 0;
 		if (s_state == S_IDLE && !s_join_asked)	/* scans leave the channel: never while joining or joined */
 			scanning = !scan_send_start();
@@ -2768,8 +3099,15 @@ void radio_poll(void)
 
 void radio_disconnect(void)	/* test hook: drop the link as a deauth would */
 {
-	if (s_state == S_UP)
+	if (s_state == S_UP) {
 		w_link_lost("asked");
+	} else if (s_rejoin) {			/* asked to leave while we were on the way back by ourselves: no */
+		rejoin_stop();
+		s_join_asked = 0;
+		s_try = -1;
+		w_teardown();
+		s_result = ENOTCONN;
+	}
 }
 
 void radio_rescan(unsigned ms)

@@ -386,7 +386,7 @@ int wlfw_start(void)
 		qmi_start(&q, QMI_REQUEST, 0, MAC_ADDR);
 		uint8_t mac[6];
 		const char *from = wifi_mac("/var/local/wifi-mac", smem_chip_serial(), mac);
-		printf("wlfw: our address %02x:%02x:%02x:%02x:%02x:%02x (%s)\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], from);
+		printf("wlfw: our address %02x:%02x:%02x:**:**:** (%s)\n", mac[0], mac[1], mac[2], from);
 		qmi_tlv(&q, 0x10, mac, 6);
 		printf("wlfw: mac address -> %d\n", request(&q, &r, 5000));
 		if (!getenv("WLFW_NO_CALREPORT")) {

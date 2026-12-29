@@ -245,7 +245,8 @@ static void step(void)
 		lk_steps(1);
 		return;
 	}
-	if (want && !failed) {
+	/* a stop under way ends first, also when the location is wanted again meanwhile */
+	if (want && !failed && st != ST_STOP && st != ST_UNREG) {
 		switch (st) {
 		case ST_IDLE: {
 			uint32_t rev = 2;
@@ -339,14 +340,14 @@ static void step(void)
 		send_req(LOC_STOP, t, n);
 		return;
 	}
-	if ((!want || failed) && st == ST_STOP) {
+	if (st == ST_STOP) {
 		uint64_t mask = 0;
 		n = tlv(t, 0, 0x01, &mask, 8);
 		st = ST_UNREG;
 		send_req(LOC_REG_EVENTS, t, n);
 		return;
 	}
-	if ((!want || failed) && st == ST_UNREG) {
+	if (st == ST_UNREG) {
 		st = ST_IDLE;
 		running = 0;
 		printf("[%6llu] gnss: session stopped (%u reports, %u fixes)\n", (unsigned long long)now_ms(), nfix, ngood);
@@ -354,11 +355,37 @@ static void step(void)
 			restart = 0;
 			failed = 0;		/* settings changed: up again (after the lock restore, if wanted) */
 		}
-		step();			/* the lock restore, if wanted */
+		step();			/* the lock restore, if wanted; or up again */
 		return;
 	}
 	if (!want && st != ST_IDLE && st != ST_RESTORE)
 		st = ST_IDLE;
+}
+
+/*
+ * 2026-12-28: fixes only while something uses the location. sweet-gnssfeed touches /var/local/gnss.want then, and lets it grow old when nothing
+ * does; until now the engine ran from the start of the phone on. Without that file (an older gnssfeed), or with the word "always", as before.
+ */
+int gnss_quit;
+
+static int asked_for(const char *on)
+{
+	struct stat s;
+	if (gnss_quit)
+		return 0;
+	if (strstr(on, "always") || stat(GNSS_WANT, &s))
+		return 1;
+	return time(NULL) - s.st_mtime < 20;
+}
+
+int gnss_idle(void)
+{
+	return st == ST_IDLE && !cur.busy;
+}
+
+int gnss_running(void)
+{
+	return st == ST_RUN;
 }
 
 static void read_on(void)
@@ -381,9 +408,10 @@ static void read_on(void)
 		else if (strstr(b, "unlock"))
 			u = 1;
 	}
+	w = w && asked_for(b);
 	if (w != want || iv != interval_ms || u != want_unlock) {
 		printf("[%6llu] gnss: %s %s (interval %u ms%s)%s\n", (unsigned long long)now_ms(), GNSS_ON,
-		       w ? "present" : "gone", iv, u == 2 ? ", unlock=all" : u ? ", unlock" : "",
+		       w ? "wanted" : gnss_quit || access(GNSS_ON, F_OK) == 0 ? "not wanted now" : "gone", iv, u == 2 ? ", unlock=all" : u ? ", unlock" : "",
 		       failed && w ? ": trying again after an earlier failure" : "");
 		if (w && running && (iv != interval_ms || u != want_unlock)) {
 			failed = 1;		/* stop, then come up again with the new settings */
@@ -426,7 +454,7 @@ void gnss_poll(void)
 {
 	uint64_t now = now_ms();
 	if (now >= next_check) {
-		next_check = now + 10000;
+		next_check = now + 2000;
 		read_on();
 		if (!want && st == ST_RUN)
 			step();

@@ -15,7 +15,11 @@ void radio_stats(void);
 unsigned radio_scans(void);	/* passive scans completed */
 void radio_scan_now(void);	/* a scan as soon as it can, also while joined (a background scan) */
 void radio_rescan(unsigned ms);	/* another passive scan in MS (while idle: not joining, not joined) */
-extern uint8_t radio_mac[6];
+extern uint8_t radio_mac[6];	/* the address in use: the phone's own, or iOS's private one for the network joined */
+void radio_set_address(const uint8_t *address);	/* of the next join; NULL: the phone's own */
+int radio_tx_room(void);	/* 1: radio_tx_ether has room for another frame */
+void radio_phy(uint8_t *phy, uint8_t *mhz);	/* of the network joined: 0 802.11a/g, 1 n, 2 ac; the width */
+int radio_address_kept(void);	/* that is the one in use already */
 
 /* station: join SSID (passphrase, 64 hex digits = PMK, or "" for open); after the first scan */
 int radio_join(const char *ssid, const char *pass);

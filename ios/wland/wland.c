@@ -43,6 +43,17 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <spawn.h>
+/* macOS has no iOS wifid behind /dev/wlan: its build (macos/build-macos.sh, -DWLAND_MACOS, from these same files) joins by itself, from
+ * wlan.conf, and never through wifid's bridge; elsewhere WLAND_NO_BRIDGE in the environment does the same */
+static int no_bridge(void)
+{
+#ifdef WLAND_MACOS
+	return 1;
+#else
+	return getenv("WLAND_NO_BRIDGE") != NULL;
+#endif
+}
+#include "logcap.h"
 #include "pmem.h"
 #include "smem.h"
 #include "link.h"
@@ -55,6 +66,7 @@
 #include "ipnet.h"
 #include "bridge.h"
 #include "dms.h"
+#include "gps5g.h"
 #include "gnss.h"
 #include "mdm.h"
 
@@ -1025,6 +1037,9 @@ static void *watch_thread(void *arg)
 		int change = st != last_st || ef != last_ef || ms != last_ms;
 		int stuck = age > 10000;
 		if (change || stuck != (said_stall != 0) || tick % 15 == 0) {
+			struct stat ws;
+			if (stat("/var/local/wland-watch.log", &ws) == 0 && ws.st_size > 1024 * 1024)
+				rename("/var/local/wland-watch.log", "/var/local/wland-watch.log.old");
 			FILE *f = fopen("/var/local/wland-watch.log", "a");
 			if (f) {
 				struct timespec up;
@@ -1119,6 +1134,7 @@ static int net(unsigned secs)
 	link_idle = net_idle;
 	signal(SIGUSR1, on_usr1);
 	signal(SIGCHLD, SIG_IGN);	/* netsvc children (ipnet.c) reap themselves */
+	log_cap();
 	watch_start();
 	if (!getenv("WLAND_NO_RESET")) {
 		int tok;
@@ -1175,7 +1191,7 @@ static int net(unsigned secs)
 			}		/* btbridge waits for this (see radio_up_mark) */
 			if (radio_failed)
 				printf("net: radio start failed\n");
-			else if (bridge_open() == 0)
+			else if (!no_bridge() && bridge_open() == 0)
 				bridge_joins = 1;	/* guacamole: wifid joins (its saved networks); our own wlan.conf
 							 * join before it showed as an "insecure network" (wifi28) */
 			else if (conf_ssid[0] && ipnet_init())
@@ -1347,6 +1363,8 @@ int main(int argc, char **argv)
 		setenv("WLFW_BDF", "2bdwlan.t0a", 0);
 	}
 	pm_init();
+	if (!strcmp(argv[1], "gps5g"))
+		return gps5g(argc > 2 ? argv[2] : NULL);
 	if (smem_init())
 		return 1;
 	const char *c = argv[1];

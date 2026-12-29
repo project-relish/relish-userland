@@ -356,8 +356,12 @@ static int find_intent(uint32_t len)
 }
 
 /* One packet into one of the modem's intents (requested if none fits), in chunks of 8K as Linux does. */
+int (*link_raw)(const void *data, uint32_t len);
+
 int link_send(const void *data, uint32_t len)
 {
+	if (link_raw)
+		return link_raw(data, len);
 	uint64_t start = now_ms(), end = start + 3000;
 	int i, asked = 0;
 	while ((i = find_intent(len)) < 0) {
@@ -413,6 +417,12 @@ static void handle_data(const uint8_t *d, uint32_t n)
 	}
 	if (qrtr_cb)
 		qrtr_cb(&hd, d + sizeof(hd), n - sizeof(hd) < hd.size ? n - sizeof(hd) : hd.size);
+}
+
+void link_raw_in(qrtr_cb_t cb, const uint8_t *data, uint32_t len)
+{
+	qrtr_cb = cb;
+	handle_data(data, len);
 }
 
 int qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,

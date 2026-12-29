@@ -67,6 +67,8 @@ static void bridge_link(int up)
 	memset(&l, 0, sizeof(l));
 	l.up = (uint8_t)(up != 0);
 	l.ssid_len = (uint8_t)radio_ssid(l.ssid, l.bssid);
+	memcpy(l.address, radio_mac, 6);		/* en0 takes it before the link is up */
+	radio_phy(&l.phy, &l.mhz);
 	printf("[%6llu] bridge: link %s '%.*s'\n", (unsigned long long)link_ms(), up ? "up" : "down", l.ssid_len, l.ssid);
 	bridge_send(FW_LINK, &l, sizeof(l));
 }
@@ -137,7 +139,9 @@ static void on_join(const struct fw_join *j)
 	bridge_joins = 1;
 	memcpy(ssid, j->ssid, j->ssid_len);
 	ssid[j->ssid_len] = 0;
-	if (radio_joined() && cl == j->ssid_len && !memcmp(cur, j->ssid, cl)) {
+	/* iOS's private address for this network; a zero from an older kernel: the phone's own */
+	radio_set_address(j->private_address ? j->address : NULL);
+	if (radio_joined() && cl == j->ssid_len && !memcmp(cur, j->ssid, cl) && radio_address_kept()) {
 		printf("[%6llu] bridge: join '%s': joined already\n", (unsigned long long)link_ms(), ssid);
 		bridge_status(FW_JOIN_DONE, 0);
 		bridge_link(1);
@@ -176,7 +180,19 @@ void bridge_poll(void)
 		hello_sent = 1;
 		printf("[%6llu] bridge: hello: the kernel makes en0\n", (unsigned long long)link_ms());
 	}
-	for (int n = 0; n < 32; n++) {
+	for (int n = 0; n < 128; n++) {
+		/* the radio is full: the kernel keeps the frames (not for long: requests come the same way) */
+		static uint64_t full_since;
+		if (!radio_tx_room()) {
+			if (!full_since)
+				full_since = link_ms();
+			if (link_ms() - full_since < 100) {
+				link_activity++;
+				break;
+			}
+		} else {
+			full_since = 0;
+		}
 		ssize_t r = read(bfd, m, sizeof(m));
 		if (r < (ssize_t)sizeof(struct fw_hdr)) {
 			/* 2026-11-30: anything but "nothing queued" is logged (at most once a minute): a read that keeps failing
@@ -219,8 +235,13 @@ void bridge_poll(void)
 			}
 			break;
 		case FW_JOIN:
-			if (h.len >= sizeof(struct fw_join))
-				on_join((const struct fw_join *)p);
+			if (h.len >= FW_JOIN_OLD) {
+				struct fw_join j;
+				memset(&j, 0, sizeof(j));
+				memcpy(&j, p, h.len < sizeof(j) ? h.len : sizeof(j));
+				on_join(&j);
+				memset(&j, 0, sizeof(j));
+			}
 			else
 				bridge_status(FW_JOIN_DONE, EINVAL);
 			break;

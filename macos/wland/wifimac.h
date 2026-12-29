@@ -1,5 +1,7 @@
 /*
- * This phone's Wi-Fi address. Every phone had 02:53:57:45:45:01 until 2026-12-24: two of them on one network got the same
+ * This phone's Wi-Fi address: since 2026-12-28 the one Android has, which OnePlus wrote into the partition "persist" at the factory; the kernel reads
+ * it there (kern.sweet_wifi_mac, bsd/dev/sweet_wifimac.c). iOS's private addresses are another matter: they come with each join (bridge.c).
+ * Without it (an older kernel, a phone whose persist has none) as before: every phone had 02:53:57:45:45:01 until 2026-12-24: two of them on one network got the same
  * IP address from the router and took it from each other. Now a locally administered address (02:...) made from the chip's
  * serial number, so it is the same after every boot and in iOS and macOS, and different on every phone. The serial itself
  * does not leave the phone (the address is a hash of it). /var/local/wifi-mac ("02:53:57:45:45:01") overrides it.
@@ -9,6 +11,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/sysctl.h>
 
 /* m from "aa:bb:cc:dd:ee:ff"; 0 = usable (a unicast address, not all zero) */
 static int wifi_mac_parse(const char *s, uint8_t m[6])
@@ -48,6 +52,10 @@ static const char *wifi_mac(const char *file, uint32_t serial, uint8_t m[6])
 		if (wifi_mac_parse(line, m) == 0)
 			return "file";
 	}
+	size_t n = sizeof(line) - 1;
+	memset(line, 0, sizeof(line));
+	if (sysctlbyname("kern.sweet_wifi_mac", line, &n, NULL, 0) == 0 && wifi_mac_parse(line, m) == 0)
+		return "the phone's own";
 	if (serial) {
 		wifi_mac_from_serial(serial, m);
 		return "chip serial";

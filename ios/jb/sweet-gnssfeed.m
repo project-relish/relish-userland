@@ -5,11 +5,20 @@
  * route jb/simloc proved). A fix older than 15 s (no sky view, gnss.on removed, wland gone) ends the simulation, so
  * Wi-Fi location takes over again; the next fresh fix starts it again. SIGTERM/SIGINT end it too.
  *   sweet-gnssfeed [-v]     -v: print every fix fed (coordinates rounded to 0.01 deg)
+ * 2026-12-28: only while something uses the location (CLCopyActiveClientsUsingLocation, asked every 2 s): then /var/local/gnss.want is
+ * touched, for wland's gnss.c, and on the 7T Pro 5G, whose GPS is in the 5G modem, `wland gps5g` runs. 30 s after the last use both end.
+ * Only when /var/local/gps5g.on is there: the second wake of that modem's link stops the whole phone (relish107, 2026-12-28). If locationd does not tell, the inner modem's GPS runs all the time as before, the 5G modem's not.
  * Needs com.apple.locationd.simulation (simloc-ents.plist). MIT, as userland/.
  */
+#include "../wland/logcap.h"
 #import <Foundation/Foundation.h>
 #import <CoreLocation/CoreLocation.h>
+#include <dlfcn.h>
 #include <objc/message.h>
+#include <spawn.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,12 +83,104 @@ static int read_fix(struct fix *f, time_t *mtime)
 	return 0;
 }
 
+/* ---- who wants the location */
+#define WANT_FILE	"/var/local/gnss.want"
+#define WLAND		"/var/local/bin/wland"
+extern char **environ;
+
+/* 1 something uses it, 0 nothing does, -1 locationd does not tell */
+static int in_use(int verbose)
+{
+	static CFTypeRef (*ask)(void);
+	static int looked;
+	static NSString *last;
+	if (!looked) {
+		looked = 1;
+		ask = (CFTypeRef (*)(void))dlsym(RTLD_DEFAULT, "CLCopyActiveClientsUsingLocation");
+	}
+	if (!ask)
+		return -1;
+	id who = CFBridgingRelease(ask());
+	if (!who)
+		return -1;
+	NSString *s = [who description];
+	if (![s isEqualToString:last]) {
+		last = s;
+		if (verbose)
+			printf("gnssfeed: using the location: %s\n", s.UTF8String);
+	}
+	return [who respondsToSelector:@selector(count)] ? [who count] > 0 : 1;
+}
+
+/* the 5G modem has its own firmware and rests (or woke for us): this is a phone whose GPS is there */
+static int gps_in_5g(void)
+{
+	int v = 0;
+	size_t n = sizeof(v);
+	return sysctlbyname("kern.sweet_pcie1_rest", &v, &n, NULL, 0) == 0 && v > 0 && access("/dev/sweetmhi_ipcr", F_OK) == 0 &&
+	    access("/var/local/gps5g.on", F_OK) == 0;
+}
+
+static pid_t gps5g_pid;
+static void gps5g_run(int on)
+{
+	static time_t not_before;
+	static int bad;
+	int st;
+	if (gps5g_pid > 0 && waitpid(gps5g_pid, &st, WNOHANG) == gps5g_pid) {
+		const int e = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+		printf("gnssfeed: wland gps5g ended (%d)\n", e);
+		gps5g_pid = 0;
+		bad = e ? bad + 1 : 0;
+		not_before = time(NULL) + (e ? 60 * bad : 5);
+		if (bad == 3)
+			printf("gnssfeed: three times in a row: not again until the next start\n");
+	}
+	if (!on && gps5g_pid > 0)
+		kill(gps5g_pid, SIGTERM);
+	if (on && gps5g_pid == 0 && bad < 3 && time(NULL) >= not_before && gps_in_5g()) {
+		char *v[] = { WLAND, "gps5g", NULL };
+		posix_spawn_file_actions_t fa;
+		posix_spawn_file_actions_init(&fa);
+		posix_spawn_file_actions_addopen(&fa, 1, "/var/local/gps5g.out", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		posix_spawn_file_actions_adddup2(&fa, 1, 2);
+		const int e = posix_spawn(&gps5g_pid, v[0], &fa, NULL, v, environ);
+		posix_spawn_file_actions_destroy(&fa);
+		if (e)
+			gps5g_pid = 0;
+		printf("gnssfeed: something uses the location: GPS from the 5G modem (%s)\n", e ? strerror(e) : "wland gps5g");
+	}
+}
+
+static void wants(int verbose)
+{
+	static time_t asked, used;
+	static int was = -2;
+	const time_t now = time(NULL);
+	if (now - asked < 2)
+		return;
+	asked = now;
+	const int u = in_use(verbose);
+	if (u > 0)
+		used = now;
+	const int on = u < 0 || (used && now - used < 30);
+	if (on)
+		close(open(WANT_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644));
+	else if (access(WANT_FILE, F_OK))		/* there, but old */
+		close(open(WANT_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644));
+	if (u != was && (u < 0 || was < 0))
+		printf("gnssfeed: locationd %s who uses the location\n", u < 0 ? "does not tell" : "tells");
+	was = u;
+	gps5g_run(u >= 0 && on);
+}
+
 int main(int argc, char **argv)
 {
 	int verbose = argc > 1 && !strcmp(argv[1], "-v");
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	signal(SIGTERM, on_sig);
 	signal(SIGINT, on_sig);
+	log_cap();
 	@autoreleasepool {
 		Class c = NSClassFromString(@"CLSimulationManager");
 		if (!c) {
@@ -101,6 +202,7 @@ int main(int argc, char **argv)
 				struct fix f;
 				time_t mt = 0, now = time(NULL);
 				int ok = read_fix(&f, &mt) == 0;
+				wants(verbose);
 				int fresh = ok && now - mt <= STALE_S && mt <= now + 5;
 				if (fresh && (f.n != last_n || mt != last_mtime)) {
 					last_n = f.n;
@@ -145,6 +247,7 @@ int main(int argc, char **argv)
 			call("flush");
 			[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1]];
 		}
+		gps5g_run(0);
 		printf("gnssfeed: exiting (%u fixes fed)\n", fed);
 	}
 	return 0;
