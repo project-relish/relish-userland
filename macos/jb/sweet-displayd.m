@@ -158,6 +158,33 @@ static float (*BKSDisplayBrightnessGetCurrent)(void);
 static int (*DisplayServicesGetBrightness)(uint32_t display, float *brightness);
 static bool (*DisplayServicesCanChangeBrightness)(uint32_t display);
 extern uint32_t CGMainDisplayID(void);
+extern int32_t CGGetOnlineDisplayList(uint32_t max, uint32_t *ids, uint32_t *n);
+extern uint32_t CGDisplayIsBuiltin(uint32_t display);
+/* relish123: the phone's screen, which is not the main display any more when that is the dock's monitor */
+static uint32_t phone_display(void)
+{
+	uint32_t id[16], n = 0;
+	if (CGGetOnlineDisplayList(16, id, &n) == 0)
+		for (uint32_t i = 0; i < n && i < 16; i++)
+			if (CGDisplayIsBuiltin(id[i]))
+				return id[i];
+	return CGMainDisplayID();
+}
+
+/* relish123: is there nothing to show on the phone's screen? With a monitor that took its memory (its buffer pa1 is the panel's; kernels before
+ * relish123, and when there was no other), or switched off with "relish-screens phone off". Beside any other monitor it stays on */
+static bool phone_dark(void)
+{
+	int on = 0;
+	size_t l = sizeof(on);
+	if (sysctlbyname("kern.sweet_fb_dp_on", &on, &l, NULL, 0) != 0 || !on)
+		return false;
+	char b[512] = "";
+	l = sizeof(b) - 1;
+	if (sysctlbyname("kern.sweet_fb_dp", b, &l, NULL, 0) != 0)
+		return true;
+	return strstr(b, "pa1 0x9c000000 ") != NULL || access("/tmp/relish-panel-display", F_OK) == 0;
+}
 /*
  * 2026-12-08: with no brightness handler registered (corebrightnessd never registered all boot, 16+ restarts)
  * DisplayServicesGetBrightness fails, and taking that as 1.0 drove the panel at 1023 (full) all session: battery
@@ -187,9 +214,9 @@ static float fallback_level(void)
 static float macos_brightness(void)
 {
 	float b = 0;
-	if (DisplayServicesCanChangeBrightness && !DisplayServicesCanChangeBrightness(CGMainDisplayID()))
+	if (DisplayServicesCanChangeBrightness && !DisplayServicesCanChangeBrightness(phone_display()))
 		return fallback_level();
-	if (!DisplayServicesGetBrightness || DisplayServicesGetBrightness(CGMainDisplayID(), &b) != 0 || !(b >= 0 && b <= 1))
+	if (!DisplayServicesGetBrightness || DisplayServicesGetBrightness(phone_display(), &b) != 0 || !(b >= 0 && b <= 1))
 		return fallback_level();
 	return b;
 }
@@ -419,10 +446,11 @@ int main(int argc, char **argv)
 				 * AMOLED pixel at 0 emits nothing) at its lowest brightness. The DP path (LM2) has no DSPP, so the TV
 				 * is untouched. Undocked, the slider and Night Shift come back as they were.
 				 */
+#if TARGET_OS_OSX
+				int docked = phone_dark();
+#else
 				int docked = 0;
-				size_t docked_len = sizeof(docked);
-				if (sysctlbyname("kern.sweet_fb_dp_on", &docked, &docked_len, NULL, 0) != 0)
-					docked = 0;
+#endif
 				if (docked != last_docked) {
 					fprintf(stderr, "sweet-displayd: %s\n", docked ? "docked: panel blanked" : "undocked: panel on");
 					last_docked = docked;

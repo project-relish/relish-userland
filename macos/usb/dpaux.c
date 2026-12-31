@@ -1409,7 +1409,7 @@ struct vmode {
  * detailed timings (base block and CTA extension) and the CTA VICs below (full CTA-861 timings); kept when the pixel
  * clock is at most maxpclk= (default 300000 kHz), the link can carry it (24 bpp, the sink's top rate and our lanes),
  * and a frame fits the kernel's DP buffer (18 MB: up to about 2560x1600). Chosen: mode=WxH@Hz if given; on a retime
- * the mode WindowServer asked for (kern.sweet_fb_dp_want); otherwise the EDID's preferred resolution at the highest
+ * the mode WindowServer asked for (kern.sweet_fb_dp_want); then the one chosen in Displays (kern.sweet_fb_desk, relish119); otherwise the EDID's preferred resolution at the highest
  * refresh it can be driven at (else the largest, then fastest). The list goes to the kernel (kern.sweet_fb_dp_modes,
  * the default marked preferred), which offers it to macOS (System Settings > Displays).
  */
@@ -1501,18 +1501,72 @@ static uint64_t dp_cap_kbps(void)
 	return (uint64_t)rate * 8 * (o_lanes && o_lanes < lanes ? o_lanes : lanes) / 1000 * LINK_MOST;	/* as main_link reckons */
 }
 
-/* fast modes that failed once are not offered again, or WindowServer would pick the same one for ever. By hand (mode=) they are tried anyway */
-#define SKIP_FILE "/var/local/dp/skip-modes"
+/* fast modes that failed are not offered again until the phone restarts, or WindowServer would pick the same one for ever. By hand (mode=) they are tried
+ * anyway. relish119: the first line is the boot they failed in; before, one failure was for good */
+#define SKIP_FILE "/var/local/dp/skipped-modes"
+static const char *boot_id(void)
+{
+	static char id[64];
+	size_t l = sizeof(id) - 1;
+	if (!id[0] && sysctlbyname("kern.bootsessionuuid", id, &l, NULL, 0))
+		snprintf(id, sizeof(id), "unknown");
+	return id;
+}
+
+static FILE *skip_open(void)			/* at the first mode; NULL: none in this boot */
+{
+	char l[64] = { 0 };
+	FILE *f = fopen(SKIP_FILE, "r");
+	if (f && (fscanf(f, "%63s", l) != 1 || strcmp(l, boot_id()))) {
+		fclose(f);
+		f = NULL;
+	}
+	return f;
+}
+
+static void skip_add(unsigned w, unsigned h, unsigned mhz)
+{
+	FILE *f = skip_open();
+	const bool more = f != NULL;
+	if (f)
+		fclose(f);
+	f = fopen(SKIP_FILE, more ? "a" : "w");
+	if (!f)
+		return;
+	if (!more)
+		fprintf(f, "%s\n", boot_id());
+	fprintf(f, "%u %u %u\n", w, h, mhz);
+	fclose(f);
+}
+
 static bool skipped(unsigned w, unsigned h, unsigned mhz)
 {
 	unsigned a, b, c;
 	bool found = false;
-	FILE *f = o_mode ? NULL : fopen(SKIP_FILE, "r");
+	FILE *f = o_mode ? NULL : skip_open();
 	while (f && !found && fscanf(f, "%u %u %u", &a, &b, &c) == 3)
 		found = a == w && b == h && (c + 500) / 1000 == (mhz + 500) / 1000;
 	if (f)
 		fclose(f);
 	return found;
+}
+
+/*
+ * relish119: the EDID's timing with fewer blank lines, so that the link can carry it: lines and rate as the monitor asked for them. CVT-RB2 leaves only 80
+ * blank pixels a line, less than HDMI has to have (138), and the usual dock makes HDMI of it. false: under 32 blank lines.
+ */
+static bool fewer_lines(const struct vmode *m, unsigned hz, uint64_t cap, struct vmode *out)
+{
+	const unsigned ht = m->ha + m->hfp + m->hsw + m->hbp;
+	const unsigned vt = (unsigned)(cap / 24 * 1000 / ((uint64_t)ht * hz));
+	*out = *m;
+	if (ht < m->ha + 138 || vt < m->va + 32 || vt >= m->va + m->vfp + m->vsw + m->vbp)
+		return false;
+	out->vfp = 3;
+	out->vsw = m->vsw < 8 ? m->vsw : 8;
+	out->vbp = vt - m->va - out->vfp - out->vsw;
+	out->pclk = (unsigned)((uint64_t)ht * vt * hz / 1000);
+	return true;
 }
 
 static void dmode_add(struct dmode *d, unsigned *n, unsigned max, const struct vmode *m, bool pref, const char *src,
@@ -1522,10 +1576,12 @@ static void dmode_add(struct dmode *d, unsigned *n, unsigned max, const struct v
 	const char *why = NULL;
 	struct vmode tight;
 	if ((uint64_t)m->pclk * 24 > cap && m->pclk <= PCLK_MOST && o_maxpclk > PCLK_EASY) {	/* the same picture and rate with the shortest blanking */
-		tight = cvt_rb2(m->ha, m->va, (mhz + 500) / 1000);
+		const bool lines = fewer_lines(m, (mhz + 500) / 1000, cap, &tight);
+		if (!lines)
+			tight = cvt_rb2(m->ha, m->va, (mhz + 500) / 1000);
 		if ((uint64_t)tight.pclk * 24 <= cap) {
-			say("    %ux%u @%u.%03u Hz (%s, %u kHz): too fast for the link as listed, %u kHz with CVT-RB2 timing", m->ha, m->va, mhz / 1000,
-			    mhz % 1000, src, m->pclk, tight.pclk);
+			say("    %ux%u @%u.%03u Hz (%s, %u kHz): too fast for the link as listed, %u kHz with %s", m->ha, m->va, mhz / 1000,
+			    mhz % 1000, src, m->pclk, tight.pclk, lines ? "fewer blank lines" : "CVT-RB2 timing");
 			m = &tight;
 			mhz = vmode_mhz(m);
 		}
@@ -1627,13 +1683,54 @@ static unsigned dmodes_collect(struct dmode *d, unsigned max)
 				dmode_add(d, &n, max, &m, false, "CTA detailed", cap);
 	}
 	}
+	/* relish119: a fast monitor's own resolution at 60 Hz too: its timing, a slower clock (the G9 lists 3840x1080 at 120 Hz only, which fills the dock's
+	 * two lanes to the brim). The last one, so that a 60 Hz the monitor lists itself comes first; to be chosen in Displays, never the start */
+	if (o_maxpclk > PCLK_EASY && dtd_vmode(g_edid + 54, &m) && vmode_mhz(&m) > 75000) {
+		struct vmode slow = m;
+		slow.pclk = (unsigned)((uint64_t)m.pclk * 60000 / vmode_mhz(&m));
+		dmode_add(d, &n, max, &slow, false, "the preferred timing, slower", cap);
+	}
 	for (unsigned i = 0; i < n; i++)
 		say("    %ux%u @%u.%03u Hz, %u kHz (%s)%s", d[i].m.ha, d[i].m.va, d[i].mhz / 1000, d[i].mhz % 1000, d[i].m.pclk,
 		    d[i].src, d[i].pref ? ", the EDID's preferred" : "");
 	return n;
 }
 
+/* relish119: who the monitor is, for its display in macOS (kern.sweet_fb_dp_monitor). The UUID is put together as Apple's displays have it: maker, product,
+ * serial, week and year, version, size.
+ * relish122: macOS takes a large monitor for a television, by its size (SkyLight, is_display_tv_or_projector), and a television is not
+ * part of the desktop: it stays empty until somebody says in a prompt what to show on it, and that prompt is on the phone's dark screen. The G9 (119 x 34 cm)
+ * was one. So a large monitor says it is 31 inches across; macOS uses the size for nothing but that and the text's default size */
+static void monitor_push(void)
+{
+	const uint8_t *e = g_edid;
+	const unsigned ven = e[8] << 8 | e[9], prod = e[10] | e[11] << 8, serial = e[12] | e[13] << 8 | e[14] << 16 | (unsigned)e[15] << 24;
+	char name[14] = { 0 }, text[200];
+	for (unsigned dd = 54; dd <= 108; dd += 18)
+		if (!e[dd] && !e[dd + 1] && e[dd + 3] == 0xfc)
+			for (unsigned i = 0; i < 13 && e[dd + 5 + i] >= ' ' && e[dd + 5 + i] < 127; i++)
+				name[i] = e[dd + 5 + i] == '|' ? ' ' : (char)e[dd + 5 + i];
+	for (size_t l = strlen(name); l && name[l - 1] == ' '; l--)
+		name[l - 1] = 0;
+	unsigned wcm = e[21], hcm = e[22];
+	if (wcm && hcm && wcm * wcm + hcm * hcm > 80 * 80) {
+		const unsigned big = wcm * wcm + hcm * hcm;
+		unsigned k = 100;			/* per cent */
+		while (k > 10 && big * k / 100 * k / 100 > 79 * 79)
+			k--;
+		say("  %u x %u cm: told to macOS as %u x %u, or it is a television to it", wcm, hcm, wcm * k / 100, hcm * k / 100);
+		wcm = wcm * k / 100;
+		hcm = hcm * k / 100;
+	}
+	snprintf(text, sizeof(text), "%u %u %u %u %u %u %u|%c%c%c|%04X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X|%s", ven, prod, serial, e[16],
+	    1990u + e[17], wcm, hcm, '@' + ((ven >> 10) & 31), '@' + ((ven >> 5) & 31), '@' + (ven & 31), ven, e[10], e[11], e[12], e[13], e[14], e[15],
+	    e[16], e[17], e[18], e[19], e[20], wcm & 255, hcm & 255, e[23], name[0] ? name : "Monitor");
+	if (sysctlbyname("kern.sweet_fb_dp_monitor", NULL, NULL, text, strlen(text) + 1))
+		say("  kern.sweet_fb_dp_monitor: %s", strerror(errno));
+}
+
 static void let_go(void);
+static bool o_first;					/* the monitor's first mode, whatever was chosen */
 static struct vmode pick_mode(bool push)
 {
 	struct vmode m = { 148500, 1920, 88, 44, 148, 1080, 4, 5, 36, true, true };  /* CEA-861 VIC 16, 1080p60 */
@@ -1655,7 +1752,7 @@ static struct vmode pick_mode(bool push)
 		say("  mode: no usable EDID mode, CEA 1920x1080@60");
 		return m;
 	}
-	/* the default: the preferred resolution at its highest easy refresh, else the largest, then fastest */
+	/* what every monitor can start with: the preferred resolution at its highest easy refresh, else the largest, then fastest */
 	int def = -1;
 	for (unsigned i = 0; i < n; i++)
 		if (d[i].pref)
@@ -1669,7 +1766,13 @@ static struct vmode pick_mode(bool push)
 			if (def < 0 || (ej && !ed) || (ej == ed && (a > b || (a == b && d[j].mhz > d[def].mhz))))
 				def = (int)j;
 		}
-	int pick = def;
+	const int sure = def;
+	/* relish122: and what it does start with: the mode it prefers itself, if the link carries it, so that the picture fills it (3840x1080 at 120 Hz on the
+	 * G9, seen working on 2026-12-30). If that does not come up, the third try takes the one above */
+	for (unsigned i = 0; i < n; i++)
+		if (d[i].pref && !o_first)
+			def = (int)i;
+	int pick = o_first ? sure : def;
 	unsigned ww = 0, wh = 0, wmhz = 0;
 	static char want[64];			/* kept: writing kern.sweet_fb_dp_modes below clears it in the kernel, and two lanes follow four */
 	size_t wl = sizeof(want) - 1;
@@ -1682,6 +1785,17 @@ static struct vmode pick_mode(bool push)
 			ww = wh = wmhz = 0;
 		else
 			say("  retime: WindowServer asked for mode %u, %ux%u @%u.%03u Hz", id, ww, wh, wmhz / 1000, wmhz % 1000);
+	} else if (push && !o_first) {		/* relish119: the size and rate chosen in Displays, without a detour over another mode */
+		char desk[48] = { 0 };
+		size_t l = sizeof(desk) - 1;
+		bool has = false;
+		if (!sysctlbyname("kern.sweet_fb_desk", desk, &l, NULL, 0) && sscanf(desk, "%u %u %u", &ww, &wh, &wmhz) == 3)
+			for (unsigned j = 0; j < n; j++)
+				has |= wmhz && d[j].m.ha == ww && d[j].m.va == wh;
+		if (has)
+			say("  chosen in Displays: %ux%u @%u Hz", ww, wh, wmhz / 1000);
+		else
+			ww = wh = wmhz = 0;
 	}
 	if (ww && wh) {
 		int best = -1;
@@ -1707,6 +1821,7 @@ static struct vmode pick_mode(bool push)
 		for (unsigned j = 0; j < n && at < (int)sizeof(list) - 24; j++)
 			at += snprintf(list + at, sizeof(list) - (size_t)at, "%s%ux%u@%u%s", j ? " " : "", d[j].m.ha, d[j].m.va,
 			    d[j].mhz, (int)j == def ? "*" : "");
+		monitor_push();
 		if (sysctlbyname("kern.sweet_fb_dp_modes", NULL, NULL, list, strlen(list) + 1))
 			say("  kern.sweet_fb_dp_modes: %s (an older kernel: macOS sees one mode)", strerror(errno));
 		else
@@ -3727,6 +3842,104 @@ static void wb_test(const struct vmode *m)
 	wr(M_WB2 + 0x150, (rd(M_WB2 + 0x150) & ~0xfu) | 0xfu);
 }
 
+/*
+ * relish123: how the right half of a wide picture is put together: DMA1's pixels on LM3. As relish105 had it (0), the G9 showed the left half and black
+ * beside it (photo 2026-12-30). The panel's own right half differs in one thing: its pipe lies on a stage above the border colour, not in the
+ * lowest one ("base"). As the panel (1) it is whole (seen on the G9 the same day). Should another phone differ: "dpaux half", docked and with a picture on the monitor, tries them all and keeps
+ * the first with pixels in the right half (LM3's checksum is another one than the border colour's alone); the next dock starts with it.
+ */
+#define HALF_FILE "/var/local/dp/right-half"
+static const struct { bool stage, split, global; const char *what; } halves[] = {
+	{ false, true, true, "base stage, LM3 a right mixer, x from the picture's left edge (relish105)" },
+	{ true, true, true, "stage 0 over the border, LM3 a right mixer, x from the picture's left edge (as the panel)" },
+	{ true, true, false, "stage 0 over the border, LM3 a right mixer, x from the half's edge" },
+	{ true, false, false, "stage 0 over the border, LM3 on its own, x from the half's edge" },
+	{ true, false, true, "stage 0 over the border, LM3 on its own, x from the picture's left edge" },
+	{ false, true, false, "base stage, LM3 a right mixer, x from the half's edge" },
+	{ false, false, false, "base stage, LM3 on its own, x from the half's edge" },
+};
+#define HALVES ((unsigned)(sizeof(halves) / sizeof(halves[0])))
+
+static unsigned half_kept(void)
+{
+	unsigned v = 1;
+	FILE *f = fopen(HALF_FILE, "r");
+	if (f) {
+		if (fscanf(f, "%u", &v) != 1 || v >= HALVES)
+			v = 1;
+		fclose(f);
+	}
+	return v;
+}
+
+/* the registers, taken with the next flush */
+static void half_set(unsigned v, unsigned part)
+{
+	const uint32_t border = halves[v].stage ? 1u << 24 : 0, stage = halves[v].stage ? 2u : 1u;
+	for (unsigned k = 0; k < 2; k++) {
+		const uint64_t lm = k ? M_LM3 : M_LM2;
+		wr(lm + 0x24, 0x00ff0000u);			/* stage 0: the picture as it is, whatever its alpha says */
+		wr(lm + 0x20, 0x100u);
+	}
+	wr(M_LM3 + 0x00, halves[v].split ? 1u << 31 : 0);
+	wr(M_DMA1 + 0x10, halves[v].global ? part : 0);
+	wr(M_CTL1 + 0x008, border | stage << 18);
+	wr(M_CTL1 + 0x00c, border | stage << 21);
+}
+
+static uint32_t half_sum(uint64_t lm)
+{
+	wr(lm + 0x310, 1u << 10);
+	wr(lm + 0x310, (1u << 31) | (1u << 8) | 1u);
+	usleep(120000);
+	return rd(lm + 0x314);
+}
+
+static int half_try(void)
+{
+	const uint32_t flush = (1u << 17) | (1u << 12) | (1u << 11) | (1u << 9) | (1u << 8), size = rd(M_LM3 + 0x04), part = size & 0xffff;
+	if (!(rd(M_CTL1 + 0x0f4) & 1) || !rd(M_CTL1 + 0x00c) || !part) {
+		say("right half: no wide picture on the monitor");
+		return 2;
+	}
+	const uint32_t was = rd(M_CTL1 + 0x00c);
+	wr(M_CTL1 + 0x00c, 1u << 24);
+	wr(M_CTL1 + 0x018, flush);
+	usleep(60000);
+	const uint32_t none = half_sum(M_LM3);
+	wr(M_CTL1 + 0x00c, was);
+	wr(M_CTL1 + 0x018, flush);
+	say("right half: %u wide, checksum with nothing in it %08x", part, none);
+	static const uint8_t order[] = { 1, 0, 2, 3, 4, 5, 6 };
+	int good = -1;
+	for (unsigned i = 0; i < sizeof(order); i++) {
+		const unsigned v = order[i];
+		half_set(v, part);
+		wr(M_CTL1 + 0x018, flush);
+		usleep(60000);
+		const uint32_t l = half_sum(M_LM2), h = half_sum(M_LM3);
+		wr(MDPB + 0x018, 1u << 24);
+		usleep(30000);
+		const bool ok = h != none, under = (rd(MDPB + 0x014) >> 24) & 1;
+		say("right half: way %u: left %08x right %08x%s%s: %s", v, l, h, ok ? " PIXELS" : " empty", under ? ", underrun" : "", halves[v].what);
+		if (ok && !under && good < 0)
+			good = (int)v;
+	}
+	half_set(good >= 0 ? (unsigned)good : half_kept(), part);
+	wr(M_CTL1 + 0x018, flush);
+	if (good < 0) {
+		say("right half: none of them has pixels there (or the picture is black there)");
+		return 1;
+	}
+	FILE *f = fopen(HALF_FILE, "w");
+	if (f) {
+		fprintf(f, "%d\n", good);
+		fclose(f);
+	}
+	say("right half: way %d from now on", good);
+	return 0;
+}
+
 static bool dock_path(const struct vmode *m, unsigned lanes, uint32_t src, unsigned stride)
 {
 	const bool stream_commit = o_nopause && o_notpg && !o_mdssreset && !o_ctltest &&
@@ -3871,6 +4084,10 @@ static bool dock_path(const struct vmode *m, unsigned lanes, uint32_t src, unsig
 	wr(M_CTL1 + 0x008, o_border ? 0x01000000u : (1u << 18) | (g_dual && both ? 1u << 21 : 0));
 	if (g_dual)
 		wr(M_CTL1 + 0x00c, o_border ? 0x01000000u : (1u << 21) | (both ? 1u << 18 : 0));
+	if (g_dual && !both && !o_border) {
+		half_set(half_kept(), part);
+		say("  right half: way %u (%s)", half_kept(), halves[half_kept()].what);
+	}
 	if (o_border)
 		wr(M_LM2 + 0x08, 0xff);                         /* border colour: not black, not the blue underflow */
 	wr(M_CTL1 + 0x014, 0);
@@ -4424,6 +4641,8 @@ int main(int argc, char **argv)
 		say("  %#llx: %08x -> %08x (read back %08x)", a, was, v, rd(a & ~3ull));
 		return 0;
 	}
+	if (!strcmp(cmd, "half"))
+		return half_try();
 	if (!strcmp(cmd, "snap"))
 		return snap();
 	if (!strcmp(cmd, "regdiff"))
@@ -4616,28 +4835,27 @@ int main(int argc, char **argv)
 	o_desktop = !strcmp(cmd, "desktop");
 	o_dock = !strcmp(cmd, "dock") || o_retime;
 	if (!strcmp(cmd, "link") || o_desktop || o_dock) {
+		for (unsigned failed = 1;; failed++) {
 		if (main_link(cc2))
 			return 0;
-		if (!g_fast || *o_stop)
+		if (!g_fast || *o_stop || failed > 3)
 			return 1;
-		say("== the fast mode did not come up: back to the monitor's first mode");
-		FILE *f = g_tried && !o_mode && hpd_high() ? fopen(SKIP_FILE, "a") : NULL;	/* a pulled cable is not the mode's fault */
-		if (f) {
-			fprintf(f, "%u %u %u\n", g_mode_w, g_mode_h, g_mode_mhz);
-			fclose(f);
-		}
+		o_first = failed == 3;	/* before that: the chosen size at another rate, if it has one */
+		say("== %ux%u @%u.%03u Hz did not come up (%s): %s", g_mode_w, g_mode_h, g_mode_mhz / 1000, g_mode_mhz % 1000,
+		    g_tried ? "training or the first frames" : "clocks", o_first ? "back to the monitor's first mode" : "the next");
+		if (hpd_high())		/* a pulled cable is not the mode's fault */
+			skip_add(g_mode_w, g_mode_h, g_mode_mhz);
 		int off = 0;		/* WindowServer hears of the panel, then of the monitor again: it has to leave the size it chose */
 		(void)sysctlbyname("kern.sweet_fb_dp_on", NULL, NULL, &off, sizeof(off));
 		undock_hw();
 		o_mode = NULL;
 		o_retime = false;
-		o_maxpclk = PCLK_EASY;
 		sleep(1);
 		phy(cc2);
 		if (!aux_init())
 			return 1;
 		dpcd_edid();
-		return main_link(cc2) ? 0 : 1;
+		}
 	}
 	say("==== dpaux done ====");
 	return 0;

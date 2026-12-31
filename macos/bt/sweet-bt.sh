@@ -8,7 +8,12 @@ T=/var/local/bt; P=$T/com.apple.bluetoothd.plist; PORT=/dev/cu.BLTH
 PARKED=/var/local/disabled-audio-plugins; OFF=/var/local/bt.off
 say() { echo "$(date '+%m-%d %H:%M:%S') $*"; }
 daemon() { pgrep -x bluetoothd | head -1; }
-out() { launchctl bootout system/com.apple.bluetoothd 2>/dev/null; launchctl disable system/com.apple.bluetoothd; }
+runs() { launchctl print system/com.apple.bluetoothd 2>/dev/null | awk '$1 == "runs" { print $3; exit }'; }	# how often launchd has started it
+park() {	# its sound plug-in without the daemon ate a core
+	A=/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver
+	[ -d $A ] && mkdir -p $PARKED && [ ! -d $PARKED/BTAudioHALPlugin.driver ] && mv $A $PARKED/ && say "the Bluetooth sound plug-in is parked" && killall coreaudiod
+}
+out() { launchctl bootout system/com.apple.bluetoothd 2>/dev/null; launchctl disable system/com.apple.bluetoothd; park; }
 case "${1:-status}" in
 run)
 	[ ! -e $OFF ] || { say "off ($OFF)"; exit 0; }
@@ -36,7 +41,9 @@ run)
 	last=$(daemon); starts=0; n=0; good=0
 	while kill -0 $bridge 2>/dev/null; do
 		sleep 5; n=$((n + 5)); now=$(daemon)
-		if [ "$now" != "$last" ]; then starts=$((starts + 1)); last=$now; good=0; say "bluetoothd is now ${now:-gone} (change $starts)"; else good=$((good + 5)); fi
+		# (one that ends within a second is mostly missed by looking every 5: launchd's own count tells)
+		r=$(runs); r=${r:-0}; [ $n -gt 5 ] || base=$r; starts=$((r - base))
+		if [ "$now" != "$last" ]; then last=$now; good=0; say "bluetoothd is now ${now:-gone} (started $r times)"; elif [ -n "$now" ]; then good=$((good + 5)); else good=0; fi
 		if [ $starts -ge 6 ] && [ $n -lt 300 ]; then
 			say "bluetoothd keeps stopping: taken out until the next start. Its last words:"
 			log show --last 3m --predicate 'process == "bluetoothd"' --style compact 2>/dev/null | grep -iE 'fault|fatal|error|fail|assert|transport|version' | tail -25

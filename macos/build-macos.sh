@@ -39,14 +39,7 @@ echo out/macos/adspd
 $CC -Wno-unused-parameter -o out/macos/tfa $I/adsp/tfa.c $I/wland/pmem.c -I$I/wland
 codesign -f -s - out/macos/tfa
 echo out/macos/tfa
-B=out/macos/HakiosAudio.driver
-rm -rf "$B"; mkdir -p "$B/Contents/MacOS"
-xcrun --sdk macosx clang -arch arm64e -mmacos-version-min=14.0 -isysroot $SDK -O1 -Wall -bundle \
-	-framework CoreFoundation -o "$B/Contents/MacOS/HakiosAudio" -DCODEC_CHANNELS=1 $I/audio/audio_plugin.c	# a Mac wants one channel of one microphone
-sed 's#<string>iPhoneOS</string>#<string>MacOSX</string>#' $I/audio/audio_plugin.plist > "$B/Contents/Info.plist"
-plutil -lint "$B/Contents/Info.plist"
-codesign -f -s - "$B"
-echo "$B"
+sh macos/build-hal.sh
 [ "${ONLY:-}" != helpers ] || exit 0
 # 2026-12-08 (hotdogg): USB-C / host bring-up probe (read-only), userland/usb/usbprobe.c
 $CC -Wno-unused-parameter -o out/macos/usbprobe usb/usbprobe.c wland/pmem.c -Iwland
@@ -68,3 +61,6 @@ echo out/macos/rebootbl
 $CC -Wno-unused-parameter -Wno-sign-compare -o out/macos/dpaux usb/dpaux.c wland/pmem.c -Iwland -Iusb
 codesign -f -s - out/macos/dpaux
 echo out/macos/dpaux
+$CC -framework CoreGraphics -o out/macos/relish-screens dock/relish-screens.c	# relish119: the phone's screen off in macOS while docked
+codesign -f -s - out/macos/relish-screens
+echo out/macos/relish-screens
