@@ -11,47 +11,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-NSArray<NSString *> *relish_ask(NSString *line, int seconds, void (^each)(NSString *line), NSString **why)
-{
-	struct sockaddr_un a = { .sun_family = AF_UNIX };
-	strlcpy(a.sun_path, "/var/run/relish-settings.sock", sizeof(a.sun_path));
-	const int s = socket(AF_UNIX, SOCK_STREAM, 0);
-	NSMutableData *d = [NSMutableData data];
-	if (s >= 0 && connect(s, (struct sockaddr *)&a, sizeof(a)) == 0) {
-		const struct timeval tv = { .tv_sec = seconds };
-		char b[1024];
-		ssize_t n;
-		size_t said = 0;
-		NSData *out = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
-		(void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-		(void)write(s, out.bytes, out.length);
-		while ((n = read(s, b, sizeof(b))) > 0) {
-			[d appendBytes:b length:(NSUInteger)n];
-			const char *p = d.bytes, *e;
-			while (each && (e = memchr(p + said, '\n', d.length - said))) {
-				NSString *l = [[NSString alloc] initWithBytes:p + said length:(NSUInteger)(e - p) - said encoding:NSUTF8StringEncoding];
-				said = (size_t)(e - p) + 1;
-				if (l)
-					each(l);
-			}
-		}
-	}
-	if (s >= 0)
-		close(s);
-	NSString *t = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-	NSMutableArray *l = [[t componentsSeparatedByString:@"\n"] mutableCopy];
-	[l removeObject:@""];
-	NSString *last = l.lastObject;
-	if ([last isEqualToString:@"ok"]) {
-		[l removeLastObject];
-		return l;
-	}
-	if (why)
-		*why = [last hasPrefix:@"error "] ? [last substringFromIndex:6] : last ? @"The Relish helper stopped answering." :
-		    @"The Relish helper is not running. It starts with the phone.";
-	return nil;
-}
-
 BOOL relish_flag(const char *name)
 {
 	int v = 0;
@@ -140,10 +99,11 @@ static void axs_set(NSString *what, BOOL on)
 	self.readings = [NSMutableDictionary dictionary];
 	dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
 	NSString *closes = @"The screen goes black for a few seconds and open apps close.";
-	self.heads = @[ @"Apps", @"Updates", @"Tweaks", @"Resolution", @"Screen", @"Speed", @"Battery", @"Storage", @"Right now", @"Restart" ];
+	self.heads = @[ @"Apps", @"Updates", @"Tweaks", @"Fingerprint", @"Resolution", @"Screen", @"Speed", @"Battery", @"Storage", @"Right now", @"Restart" ];
 	self.foots = @[
 		@"",
 		@"They come from relish-server on your own computer, and only when you ask.",
+		@"",
 		@"",
 		@"The panel always shows 1440 × 3120; this is what iOS draws. More pixels are sharper and slower. If the Home Screen does "
 		 "not come back, or you restart before opening this app again, the phone returns to Fast.",
@@ -168,6 +128,9 @@ static void axs_set(NSString *what, BOOL on)
 		],
 		@[
 			row(Screen, @"Sileo and tweaks", @"Not installed unless you want it", @"tweaks", nil, nil),
+		],
+		@[
+			row(Screen, @"Fingerprint", @"Unlock with the sensor under the screen", @"finger", nil, nil),
 		],
 		@[
 			row(Choice, @"Fast", @"828 × 1792, as iPhone 11", @"size", @"828x1792", closes),
@@ -356,7 +319,7 @@ static void axs_set(NSString *what, BOOL on)
 		[UIApplication.sharedApplication openURL:[NSURL URLWithString:r.key] options:@{} completionHandler:nil];
 	} else if (r.kind == Screen) {
 		[self.navigationController pushViewController:[r.key isEqualToString:@"install"] ? relish_install_screen() :
-		    [r.key isEqualToString:@"apps"] ? relish_apps_screen() : relish_update_screen(r.key) animated:YES];
+		    [r.key isEqualToString:@"apps"] ? relish_apps_screen() : [r.key isEqualToString:@"finger"] ? relish_finger_screen() : relish_update_screen(r.key) animated:YES];
 	} else if (r.kind == Later) {
 		UIAlertController *a = [UIAlertController alertControllerWithTitle:r.title message:r.question preferredStyle:UIAlertControllerStyleAlert];
 		[a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];

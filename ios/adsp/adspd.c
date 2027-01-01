@@ -875,6 +875,16 @@ static void report_send(uint32_t slot, unsigned len, struct sweet_motion_report 
 	}
 }
 
+/* how dark it must be for the display to stay off, in tenths of a lux; 0: never mind (kern.sweet_wake_dark, relish141) */
+static float lux = -1;
+static bool too_dark(void)
+{
+	int tenths = 5;
+	size_t n = sizeof(tenths);
+	(void)sysctlbyname("kern.sweet_wake_dark", &tenths, &n, NULL, 0);
+	return lux >= 0 && tenths > 0 && lux * 10 < (float)tenths;
+}
+
 /* raise to wake (raise.h), once per accelerometer sample; the kernel says when the display is off (relish62) */
 static struct raise raise_st;
 static void raise_put(void)
@@ -895,9 +905,27 @@ static void raise_put(void)
 			have = 0;
 			return;
 		}
+		if (off && !raise_st.off) {
+			FILE *f = fopen("/var/local/raise.conf", "r");
+			raise_st.turn = raise_st.hold = raise_st.still = 0;
+			if (f) {
+				if (fscanf(f, "%f %f %f", &raise_st.turn, &raise_st.hold, &raise_st.still) < 1)
+					raise_st.turn = 0;
+				fclose(f);
+			}
+		}
 		raise_display(&raise_st, off != 0, ms);
+		if (off)
+			raise_st.dark = too_dark();
 	}
-	if (!raise_step(&raise_st, fus.acc, fus_len(fus.w), ms))
+	const bool woke = raise_step(&raise_st, fus.acc, fus_len(fus.w), ms);
+	if (raise_st.miss_turn > 15) {
+		static unsigned misses;
+		if (misses++ < 200)
+			printf("raise: not enough: turned %.0f degrees, still for %u ms, %.1f lux\n", raise_st.miss_turn, raise_st.miss_hold, lux);
+	}
+	raise_st.miss_turn = 0;
+	if (!woke)
 		return;
 	const uint64_t now = mach_absolute_time();
 	r.slot = 1;			/* FF0C/3, the wake gesture service */
@@ -905,7 +933,7 @@ static void raise_put(void)
 	r.ts = now;
 	const int e = sysctlbyname("kern.sweet_hid_motion_report", NULL, NULL, &r, sizeof(r)) != 0 ? errno : 0;
 	if (wakes++ < 200)
-		printf("raise: raised, display off for %.1f s, up %.2f %.2f %.2f: %s\n", (double)(ms - raise_st.off_ms) / 1000, fus.acc[0], fus.acc[1],
+		printf("raise: raised, display off for %.1f s, %.1f lux, up %.2f %.2f %.2f: %s\n", (double)(ms - raise_st.off_ms) / 1000, lux, fus.acc[0], fus.acc[1],
 		       fus.acc[2], e ? strerror(e) : "sent");
 }
 
@@ -976,6 +1004,7 @@ static void sns_hid_put(struct sns_sensor *t)
 	} else if (!strcmp(t->type, "ambient_light")) {
 		r.kind = 5;
 		r.v[0] = t->nv ? t->v[0] : 0.0f;
+		lux = t->nv ? t->v[0] : -1;
 		/* Standard SNS ALS data[1] is raw ADC, not CCT. */
 		r.v[1] = t->nv > 2 ? t->v[2] : 0.0f;
 		r.v[2] = t->nv > 1 ? t->v[1] : 0.0f;

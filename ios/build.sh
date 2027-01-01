@@ -28,6 +28,7 @@ build sweet-fs fsutil/sweet-fs.c -framework CoreFoundation
 # MobileGestalt answer cache editor (metal/gamekit for AB2; ArtworkDeviceSubType for the Dynamic Island); install to /usr/local/bin
 build mgtool jb/mgtool.c -framework CoreFoundation
 build perfstate jb/perfstate.c -framework CoreFoundation
+codesign -f -s - --entitlements jb/perfstate-ents.plist out/perfstate
 # reboot to fastboot (PMIC restart reason; needs boot-arg sweetpmem=1): install to /var/local/bin
 build rebootbl jb/rebootbl.c
 build kmsg kmsg/kmsg.c            # 2026-11-30: dmesg for the iOS root (kmsg -f "SWEET FB: 5s:" = frame rate)

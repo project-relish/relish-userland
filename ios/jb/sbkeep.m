@@ -57,6 +57,9 @@
  *      turned into window coordinates (3 of 62 ms). While a page moves the last ones are used again, as long as the screen's orientation and traits are the same.
  *      (Tried and taken out: the App Library told that it appears only when the page stands. The first frame got 8 ms cheaper, the frames at the end dearer, no gain;
  *      and before its first appearance it has no icons, so it slid in as empty boxes.)
+ *   13. (2027-01-01, wanted: it moved too much and too often) The icons do not move with the phone: -[SBFolderView isParallaxEnabled] is NO, Apple's own way with
+ *      Reduce Motion, which leaves the whole page of icons where it is; and a badge does not move on its icon. The wallpaper keeps its movement.
+ *      With /var/local/icon-motion there they move as on an iPhone.
  * App snapshots (ported from OneiOS userland/metal/SnapshotFormat.inc, MIT; itself from ios-garnet's inject_sb.c,
  * the HakiOS authors): +[XBApplicationSnapshotManifestImpl _outputFormatForSnapshot:] (SplashBoard, iOS 27.2: 3 JPEG
  * for an opaque picture, else 1 = ATX, an ASTC texture) picks the file format of the picture SpringBoard takes of an
@@ -472,6 +475,10 @@ scene_settings(id self, SEL sel)
 	return kept;
 }
 
+/* 13 */
+static BOOL no_motion(id self, SEL sel) { return NO; }
+static void no_badge_motion(id self, SEL sel) { }
+
 static int snapshots_hooked;
 static long
 snapshot_format(id self, SEL sel, id snapshot)
@@ -524,6 +531,16 @@ sbkeep_init(void)
 	if (folder == NULL) {
 		note("SBFolderView not found: nothing changed", NULL, NULL);
 		return;
+	}
+	if (access("/var/local/icon-motion", F_OK) != 0) {
+		Method parallax = method_with(folder, "isParallaxEnabled", "B", 2), badge = method_with(objc_getClass("SBIconBadgeView"), "_applyParallaxSettings", "v", 2);
+		if (parallax) {
+			method_setImplementation(parallax, (IMP)no_motion);
+			note("icons do not move with the phone", NULL, NULL);
+		}
+		if (badge) {
+			method_setImplementation(badge, (IMP)no_badge_motion);
+		}
 	}
 	Method m = method_with(folder, "maximumPrefetchedCellCount", "Qq", 2);
 	if (m) {

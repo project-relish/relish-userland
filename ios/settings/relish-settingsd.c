@@ -6,7 +6,7 @@
  *   relish-settingsd get
  *
  * One request a connection, one line: "get", "set KEY VALUE" or "do ACTION"; the answer is lines, the last one "ok" or "error WHY".
- * Only root and the app itself are answered (the peer's uid and executable).
+ * Only root and the app itself (for fingers also iOS's Settings) are answered (the peer's uid and executable).
  *
  * "app ..." is for apps from IPA files: relish-ipa (relish-ipa.m) does the work and answers on the connection itself, with "progress" lines on the way:
  *   app list | app look NAME | app install MEMORY JIT NAME | app install-system MEMORY JIT NAME | app set MEMORY JIT BUNDLEID | app remove BUNDLEID |
@@ -17,6 +17,8 @@
  *   update status | ios | ipas | forget | driver | helpers | pair HOST CODE | build boot SYSTEMS 0|1 | build helpers | wait JOB | boot NAME | ipa NAME
  * "clean status | now": relish-clean (relish-clean.c), the logs. It also runs by itself: soon after the start, at once when the disk is nearly full (before
  * SpringBoard trips over it), then every hour; it warns on the screen when little is left.
+ * "finger status | on | off | cancel | remove ID | add PASSCODE | match CONTEXT": relish-fpd (ios/fp/serve.c), the fingerprint sensor. The passcode is checked here, by the
+ * kernel, and goes no further; wrong ones count as on the lock screen.
  * "tweaks status | install | remove | on | off": relish-tweaks (relish-tweaks.m), Sileo and the tweak loader. The kernel lets loaded code be changed
  * (kern.sweet_tweaks) only while TWEAKS is there, set here at every start.
  *
@@ -58,6 +60,8 @@ int proc_pidpath(int pid, void *buffer, uint32_t size);
 #define SOCK "/var/run/relish-settings.sock"
 #define CONF "/var/local/relish-settings.conf"
 #define APP "/Applications/Relish.app/Relish"
+#define PREFS "/Applications/Preferences.app/Preferences"
+#define COREAUTH "/System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd"	/* Touch ID for apps (touchid.m) */
 #define BIN "/var/local/bin/"
 #define TWEAKS "/var/local/tweaks/on"
 #define SAFE_SIZE "828x1792"
@@ -552,6 +556,51 @@ tweaks_request(int fd, const char *verb)
 	return start(j);
 }
 
+/* LINE: what follows "finger ". GIVEN: the passcode was asked for already (iOS's Settings does before it opens that page) */
+static int
+finger_request(int fd, char *line, int given)
+{
+	static const char *const known[] = { "status", "on", "off", "cancel" };
+	const char *id = NULL, *verb = NULL;
+	for (int i = 0; i < 4; i++)
+		if (!strcmp(line, known[i]))
+			verb = known[i];
+	if (!strncmp(line, "remove ", 7) && line[7] && strspn(line + 7, "0123456789") == strlen(line + 7)) {
+		verb = "remove";
+		id = line + 7;
+	} else if (!strncmp(line, "match ", 6) && strlen(line + 6) == 32 && strspn(line + 6, "0123456789abcdef") == 32) {
+		verb = "match";
+		id = line + 6;
+	} else if (given && !strcmp(line, "add")) {
+		verb = "add";
+	} else if (!strncmp(line, "add ", 4) && line[4]) {
+		const int e = sysctlbyname("kern.sweet_passcode_check", NULL, NULL, line + 4, strlen(line + 4)) == 0 ? 0 : errno;
+		memset(line + 4, 0, strlen(line + 4));
+		if (e) {
+			say("finger add: %s", strerror(e));
+			answer(fd, "error %s\n", e == EAUTH ? "That is not the passcode." : e == EBUSY ? "Too many wrong passcodes. Wait a few minutes." :
+			    e == ENOENT ? "Set a passcode first (Settings), with a kernel from relish138 on." : strerror(e));
+			return 0;
+		}
+		verb = "add";
+	}
+	struct job *j = verb ? calloc(1, sizeof(*j)) : NULL;
+	if (!j) {
+		answer(fd, "error no such request\n");
+		return 0;
+	}
+	if (strcmp(verb, "status") && strcmp(verb, "match"))
+		say("finger %s", verb);
+	j->exe = "relish-fpd";
+	j->fd = fd;
+	j->v[0] = strdup(j->exe);
+	j->v[1] = strdup("ask");
+	j->v[2] = strdup(verb);
+	if (id)
+		j->v[3] = strdup(id);
+	return start(j);
+}
+
 /* LINE: what follows "app ". 1: the connection is the job's now */
 static int
 app_request(int fd, char *line)
@@ -678,7 +727,7 @@ request(int fd, char *line, int from_app)
 	answer(fd, "error what?\n");
 }
 
-/* 1 the app, 2 root, 0 nobody we answer */
+/* 1 the app, 2 root, 3 iOS's Settings (fingers only: prefs.m), 0 nobody we answer */
 static int
 who(int fd)
 {
@@ -693,6 +742,10 @@ who(int fd)
 		return 2;
 	if (getsockopt(fd, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &pid, &n) != 0 || proc_pidpath(pid, path, sizeof(path)) <= 0)
 		return 0;
+	if (strcmp(path, PREFS) == 0 || strcmp(path, "/private" PREFS) == 0)
+		return 3;
+	if (strcmp(path, COREAUTH) == 0)
+		return 4;
 	return strcmp(path, APP) == 0 || strcmp(path, "/private" APP) == 0;
 }
 
@@ -776,7 +829,11 @@ serve(void)
 		}
 		line[n] = 0;
 		line[strcspn(line, "\n")] = 0;
-		if (w && !strncmp(line, "app ", 4)) {
+		if (w == 4 && strcmp(line, "finger status") && strncmp(line, "finger match ", 13)) {
+			answer(c, "error not for this program\n");
+		} else if (w == 3 && strncmp(line, "finger ", 7)) {
+			answer(c, "error only fingers\n");
+		} else if (w && !strncmp(line, "app ", 4)) {
 			if (app_request(c, line + 4))
 				continue;
 		} else if (w && !strncmp(line, "update ", 7)) {
@@ -784,6 +841,9 @@ serve(void)
 				continue;
 		} else if (w && !strncmp(line, "tweaks ", 7)) {
 			if (tweaks_request(c, line + 7))
+				continue;
+		} else if (w && !strncmp(line, "finger ", 7)) {
+			if (finger_request(c, line + 7, w != 1))
 				continue;
 		} else if (w && !strncmp(line, "clean ", 6)) {
 			if (clean_request(c, line + 6))

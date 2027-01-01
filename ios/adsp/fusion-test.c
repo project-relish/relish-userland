@@ -81,8 +81,54 @@ static void ordinary(int hz, int kind, float amp)
 	CHECK(worst < 25, "heading off by %.1f", worst);
 }
 
+/* what the Home Screen's parallax gets: steady on the table and in the hand, right after a moment, and no delay in a turn */
+static float shake(const float a[4], float last[4])
+{
+	const float c[4] = { -last[0], -last[1], -last[2], last[3] };
+	float d[4];
+	fus_qmul(c, a, d);
+	memcpy(last, a, 4 * sizeof(float));
+	return 2 * asinf(fminf(1, sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]))) * 57.3f;
+}
+
+static void steady(int hz)
+{
+	const float dt = 1.0f / hz, zero[3] = { 0 };
+	struct fusion f;
+	float q[4], lq[4], lo[4], raw[2] = { 0 }, out[2] = { 0 }, lag = 0;
+	fus_init(&f);
+	flat(30, q);
+	for (int i = 0; i < 6 * hz; i++)
+		feed(&f, q, zero, dt);
+	memcpy(lq, f.q6, sizeof(lq));
+	memcpy(lo, f.out, sizeof(lo));
+	for (int k = 0; k < 2; k++)
+		for (int i = 0; i < 10 * hz; i++) {
+			const float t = i * dt, w[3] = { k * 0.12f * sinf(50 * t), k * 0.12f * cosf(43 * t), 0 };
+			step(q, w, dt);
+			feed(&f, q, w, dt);
+			raw[k] += shake(f.q6, lq) / 10;
+			out[k] += shake(f.out, lo) / 10;
+		}
+	for (int i = 0; i < hz; i++) {			/* a game's turn, 60 degrees a second */
+		const float w[3] = { 1.05f, 0, 0 };
+		step(q, w, dt);
+		feed(&f, q, w, dt);
+		lag = fmaxf(lag, tilt_err(f.out, f.q6));
+	}
+	for (int i = 0; i < 4 * hz; i++)
+		feed(&f, q, zero, dt);
+	printf("%3d Hz movement in degrees a second: table %.2f -> %.2f, hand %.2f -> %.2f; behind in a turn %.2f, 4 s after it %.2f\n", hz, raw[0], out[0], raw[1],
+	       out[1], lag, tilt_err(f.out, f.q6));
+	CHECK(out[0] < raw[0] / 3 && out[1] < raw[1] / 3, "not steady");
+	CHECK(lag < 0.3f && tilt_err(f.out, f.q6) < 0.1f, "behind");
+}
+
 int main(void)
 {
+	steady(20);
+	steady(50);
+	steady(100);
 	for (int hz = 25; hz <= 100; hz *= 2) {
 		ordinary(hz, 0, 0);
 		ordinary(hz, 1, 60);

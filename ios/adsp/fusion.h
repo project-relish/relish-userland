@@ -21,6 +21,7 @@
 
 struct fusion {
 	float q6[4], q9[4];
+	float out[4];			/* q6 as iOS gets it: steady in the hand (fus_steady) */
 	float bias[3];			/* gyro, rad/s */
 	float up[3], acc[3];		/* unit "up" and the acceleration in g, device axes, SLPI sign */
 	float w[3];			/* last rate without the bias */
@@ -72,7 +73,7 @@ static inline void fus_tilt(const float up[3], float q[4])
 static inline void fus_init(struct fusion *f)
 {
 	memset(f, 0, sizeof(*f));
-	f->q6[3] = f->q9[3] = 1;
+	f->q6[3] = f->q9[3] = f->out[3] = 1;
 }
 
 static inline void fus_mag_offset(struct fusion *f, const float b[3], int level)
@@ -304,6 +305,31 @@ static inline void fus_turn(float q[4], const float w[3], float dt)
 }
 
 /* one gyro sample, dt seconds after the one before: both attitudes */
+/*
+ * 2027-01-01: the Home Screen's icons and the wallpaper follow the attitude (parallax) and shook with the sensors' noise and the hand's tremor. What iOS gets
+ * now leaves out up to FUS_PLAY degrees of it while the phone hardly turns and makes that up slowly, so that Level is right after a second or two; the
+ * faster the phone turns, the less is left out, from about 30 degrees a second nothing: games feel no delay.
+ */
+#define FUS_PLAY	0.5f
+static inline void fus_steady(struct fusion *f, float dt)
+{
+	const float c[4] = { -f->out[0], -f->out[1], -f->out[2], f->out[3] };
+	float d[4];
+	fus_qmul(c, f->q6, d);
+	const float s = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+	const float sign = d[3] < 0 ? -2.0f : 2.0f, angle = 2 * atan2f(s, fabsf(d[3]));
+	if (!(angle < 0.35f)) {			/* a jump, or the start */
+		memcpy(f->out, f->q6, sizeof(f->out));
+		return;
+	}
+	if (angle < 1e-6f)
+		return;
+	const float play = FUS_PLAY / 57.29578f * fmaxf(0, fminf(1, 1 - (fus_len(f->w) - 0.05f) / 0.45f));
+	const float over = fmaxf(0, angle - play), part = (over + (angle - over) * fminf(1, dt / 1.2f)) / angle;
+	const float turn[3] = { sign * d[0] * part, sign * d[1] * part, sign * d[2] * part };
+	fus_turn(f->out, turn, 1);
+}
+
 static inline void fus_gyro(struct fusion *f, const float g[3], float dt)
 {
 	if (!(dt > 0) || dt > 0.5f)
@@ -347,6 +373,7 @@ static inline void fus_gyro(struct fusion *f, const float g[3], float dt)
 		e[2] = kp * (a[0] * v[1] - a[1] * v[0]);
 		fus_turn(q, e, dt);
 	}
+	fus_steady(f, dt);
 	if (!f->have_mag || f->level == 0)
 		return;
 	if (!f->have_q9)
@@ -413,7 +440,7 @@ static inline unsigned fus_report6(const struct fusion *f, uint8_t o[FUS_REPORT6
 	memset(o, 0, FUS_REPORT6);
 	o[0] = 3;
 	memcpy(o + 1, &st, 2);			/* unaligned: the six-axis report has its status at 1 */
-	fus_put(o + 12, f->q6, 4);
+	fus_put(o + 12, f->out, 4);
 	fus_put(o + 28, f->w, 3);
 	fus_put(o + 40, ua, 3);
 	fus_put(o + 52, tail, 2);

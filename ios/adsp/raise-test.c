@@ -48,9 +48,21 @@ int main(void)
 		raise_display(&r, true, t + 1);
 		want("lowered", hz, go(&r, hz, 55, -80, 0, 0, 700, 0.05f), 0);
 		want("tilted slowly", hz, go(&r, hz, 10, 10, 0, 0, 1500, 0.02f) + go(&r, hz, 10, 45, 0, 0, 9000, 0.02f), 0);
+		want("a small raise, soon still", hz, go(&r, hz, 8, 8, 0, 0, 1500, 0.02f) + go(&r, hz, 8, 42, 0, 5, 450, 0.04f) + go(&r, hz, 42, 42, 5, 5, 400, 0.05f) +
+		     go(&r, hz, 42, 8, 5, 0, 600, 0.03f), 1);
+		want("only a nudge", hz, go(&r, hz, 15, 15, 0, 0, 1500, 0.02f) + go(&r, hz, 15, 36, 0, 0, 500, 0.03f) + go(&r, hz, 36, 36, 0, 0, 1000, 0.03f), 0);
+		want("a look past it", hz, go(&r, hz, 0, 0, 0, 0, 1500, 0.02f) + go(&r, hz, 0, 50, 0, 0, 500, 0.03f) + go(&r, hz, 50, -40, 0, 0, 500, 0.03f), 0);
+		for (int k = 0; k < 6; k++)
+			want("walking, in the hand", hz, go(&r, hz, -60, 35, 0, 10, 550, 0.15f) + go(&r, hz, 35, -60, 10, 0, 550, 0.15f), 0);
 		want("onto its side", hz, go(&r, hz, 0, 0, 0, 0, 1500, 0.02f) + go(&r, hz, 0, 20, 0, 70, 600, 0.03f) + go(&r, hz, 20, 20, 70, 70, 800, 0.03f), 0);
 		r.covered = true;
 		want("in a pocket", hz, go(&r, hz, 0, 0, 0, 0, 1500, 0.02f) + go(&r, hz, 0, 50, 0, 0, 600, 0.1f) + go(&r, hz, 50, 50, 0, 0, 900, 0.1f), 0);
+		r.covered = false;
+		r.dark = true;
+		want("in a dark bag", hz, go(&r, hz, 0, 0, 0, 0, 1500, 0.02f) + go(&r, hz, 0, 50, 0, 0, 600, 0.03f) + go(&r, hz, 50, 50, 0, 0, 900, 0.02f), 0);
+		want("still dark", hz, go(&r, hz, 50, -60, 0, 0, 600, 0.03f) + go(&r, hz, -60, -60, 0, 0, 900, 0.03f), 0);
+		r.dark = false;
+		want("taken out of it", hz, go(&r, hz, -60, 50, 0, 0, 700, 0.05f) + go(&r, hz, 50, 50, 0, 0, 900, 0.03f), 1);
 	}
 	uint8_t o[RAISE_REPORT];
 	uint64_t m = 0x1122334455667788ull, b;

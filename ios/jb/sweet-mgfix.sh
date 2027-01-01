@@ -20,7 +20,13 @@ mg=/var/local/bin/mgtool
 # 2026-11-27: Battery Health needs powerlogd's perfManagementState (PerfPowerServices is not in this root):
 # 1 = normal peak performance (this port never throttles for battery age). Every boot; cheap.
 if [ -x /var/local/bin/perfstate ]; then
-	/var/local/bin/perfstate 1 && { /var/jb/usr/bin/killall cfprefsd 2>/dev/null || killall cfprefsd; }   # exit 3: already 1
+	# exit 3: already 1; 1: no file yet and no container service either, this early in a start: a few more times (2026-12-31)
+	for i in {1..10}; do
+		/var/local/bin/perfstate 1; r=$?
+		[ $r = 0 ] && { /var/jb/usr/bin/killall cfprefsd 2>/dev/null || killall cfprefsd; }
+		[ $r = 1 ] || break
+		pause 3
+	done
 fi
 for i in {1..120}; do [ -f $cache ] && break; pause 1; done
 [ -f $cache ] || { echo "$(now) no MobileGestalt cache after 120 s"; exit 0; }
